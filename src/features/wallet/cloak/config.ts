@@ -16,13 +16,13 @@ import { PublicKey } from '@solana/web3.js';
 
 /** wSOL sentinel the SDK/program use to mean "native SOL". */
 export const WSOL_MINT_ADDRESS = 'So11111111111111111111111111111111111111112';
-export const USDC_MINT_ADDRESS = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-export const USDT_MINT_ADDRESS = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+const USDC_MINT_ADDRESS = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const USDT_MINT_ADDRESS = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
 
 /** Re-export of the SDK's own constant so mint comparisons use one canonical instance. */
 export const WSOL_MINT = NATIVE_SOL_MINT;
-export const USDC_MINT = new PublicKey(USDC_MINT_ADDRESS);
-export const USDT_MINT = new PublicKey(USDT_MINT_ADDRESS);
+const USDC_MINT = new PublicKey(USDC_MINT_ADDRESS);
+const USDT_MINT = new PublicKey(USDT_MINT_ADDRESS);
 
 /** All three tokens confirmed live on mainnet for `zh1eLd6r` (Phase 0, 2026-08-07). */
 export const CLOAK_SUPPORTED_MINTS: readonly PublicKey[] = [

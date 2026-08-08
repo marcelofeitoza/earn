@@ -131,7 +131,7 @@ export interface PendingStore {
   remove(key: string): void | Promise<void>;
 }
 
-export interface CloakPendingWithdraw {
+interface CloakPendingWithdraw {
   readonly stage: 'shielded';
   readonly walletAddress: string;
   readonly mint: string;
@@ -196,7 +196,7 @@ export async function hasPendingCloakWithdraw(
  * silently returning null, so callers don't mistake "can't read" for
  * "nothing pending".
  */
-export async function getPendingCloakWithdraw(
+async function getPendingCloakWithdraw(
   store: PendingStore,
   walletAddress: string,
   masterSeed: Uint8Array,
@@ -235,20 +235,20 @@ export type CloakWithdrawStage =
   | 'withdrawing'
   | 'done';
 
-export type CloakProgressCallback = (
+type CloakProgressCallback = (
   stage: CloakWithdrawStage,
   detail?: string,
 ) => void;
 
 // ---- Preflight ---------------------------------------------------------------
 
-export type CloakPreflightReason =
+type CloakPreflightReason =
   | 'unsupported-mint'
   | 'below-minimum-deposit'
   | 'insufficient-gas'
   | 'pending-withdraw-exists';
 
-export class CloakPreflightError extends Error {
+class CloakPreflightError extends Error {
   readonly reason: CloakPreflightReason;
 
   constructor(reason: CloakPreflightReason, message: string) {

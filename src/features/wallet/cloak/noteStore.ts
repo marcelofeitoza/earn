@@ -75,7 +75,7 @@ function storeKey(walletAddress: string): string {
   return `cloak:notes:${walletAddress}`;
 }
 
-export function emptyNoteStoreState(): NoteStoreState {
+function emptyNoteStoreState(): NoteStoreState {
   return { notes: [], cursorByMint: {} };
 }
 

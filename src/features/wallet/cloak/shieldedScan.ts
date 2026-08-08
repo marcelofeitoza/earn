@@ -45,13 +45,13 @@ const DEFAULT_MAX_SIGNATURES = 2000;
 
 // ---- Pure helpers (unit-testable without RPC) --------------------------------
 
-export interface SignatureEntry {
+interface SignatureEntry {
   readonly signature: string;
   readonly slot: number;
   readonly err: unknown;
 }
 
-export interface PartitionedSignaturePage {
+interface PartitionedSignaturePage {
   readonly candidates: readonly { signature: string; slot: number }[];
   readonly reachedFloor: boolean;
 }
@@ -62,7 +62,7 @@ export interface PartitionedSignaturePage {
  * than the floor (worth fetching + decrypting) and reports whether this
  * page's tail reached the floor (so the caller can stop paging).
  */
-export function partitionSignaturePage(
+function partitionSignaturePage(
   page: readonly SignatureEntry[],
   floorSlot: number,
 ): PartitionedSignaturePage {
@@ -87,7 +87,7 @@ export function partitionSignaturePage(
  * cursor untouched so the next call retries the same window instead of
  * silently skipping unscanned history.
  */
-export function nextCursorSlot(params: {
+function nextCursorSlot(params: {
   readonly currentCursorSlot: number;
   readonly backfillFloorSlot: number;
   readonly newestObservedSlot: number | null;
