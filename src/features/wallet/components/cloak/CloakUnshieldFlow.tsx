@@ -69,8 +69,7 @@ function stageIndexFor(status: string): number {
  * The staged-progress markup below mirrors `CloakProgress.tsx`'s visuals
  * exactly (same classNames) but is its own render, not a shared import: this
  * flow's stage list differs (no shield leg - resolving already-owned notes
- * instead), the same reasoning `cloak-harness.tsx`'s `HarnessCloakProgress`
- * already used for a state shape `useCloakWithdraw()` doesn't produce.
+ * instead) from a state shape `useCloakWithdraw()` doesn't produce.
  */
 export function CloakUnshieldFlow({
   connection,

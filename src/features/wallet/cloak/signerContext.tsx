@@ -12,8 +12,7 @@ import { type CloakSigner, useCloakPrivySigner } from './privySigner';
  * `useCloakSigner()` falls straight through to the real Privy-backed signer,
  * byte-for-byte the same value `useCloakPrivySigner()` already returned. A
  * `CloakSignerProvider value={mockSigner}` inserted only in a dev/test tree
- * (e.g. `cloak-harness.tsx`) overrides it without touching any consuming
- * component's internals.
+ * overrides it without touching any consuming component's internals.
  *
  * `NOT_OVERRIDDEN` (rather than `undefined`) is the "no provider above"
  * sentinel so a provider can legitimately pass `value={null}` (signer not
