@@ -85,7 +85,7 @@ function readBe32(bytes: Uint8Array, offset: number): bigint {
 }
 
 /** Encrypts `(amount, blinding)` to `recipientPvk` (X25519 public view key). */
-function encryptCompactNoteForRecipient(
+export function encryptCompactNoteForRecipient(
   amount: bigint,
   blinding: bigint,
   recipientPvk: Uint8Array,
