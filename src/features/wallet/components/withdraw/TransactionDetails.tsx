@@ -4,11 +4,14 @@ import { ArrowUpRight } from 'lucide-react';
 import { useTokenByMintAddress } from '@/constants/tokenList';
 import { truncatePublicKey } from '@/utils/truncatePublicKey';
 
+import { explorerTxUrl } from '../../utils/explorer';
+
 import { type TxData } from '../../types/TxData';
 
 export const TransactionDetails = ({ txData }: { txData: TxData }) => {
   const { signature, tokenAddress, amount, recipientAddress } = txData;
   const token = useTokenByMintAddress(tokenAddress);
+  const explorer = explorerTxUrl(signature);
   const tokenImg = token?.icon;
   const tokenSymbol = token?.tokenSymbol;
 
@@ -72,7 +75,7 @@ export const TransactionDetails = ({ txData }: { txData: TxData }) => {
         <div className="flex justify-between text-sm">
           <span className="text-slate-400">Txn ID</span>
           <a
-            href={`https://solscan.io/tx/${signature}`}
+            href={explorer.url}
             className="text-slate-600 underline"
             target="_blank"
             rel="noopener noreferrer"
@@ -83,13 +86,13 @@ export const TransactionDetails = ({ txData }: { txData: TxData }) => {
       </div>
 
       <a
-        href={`https://solscan.io/tx/${signature}`}
+        href={explorer.url}
         className="w-full rounded-md border border-slate-400 py-3 text-center text-sm text-slate-500"
         target="_blank"
         rel="noopener noreferrer"
       >
         <div className="flex items-center justify-center gap-2">
-          View on Solscan
+          {explorer.label}
           <ArrowUpRight className="h-4 w-4" />
         </div>
       </a>
