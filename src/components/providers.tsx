@@ -6,6 +6,7 @@ import { SessionProvider } from 'next-auth/react';
 import { useEffect, useState } from 'react';
 
 import { ExternalLinkDialogProvider } from '@/components/shared/ExternalLinkDialogProvider';
+import { rpcEndpoint } from '@/features/wallet/utils/rpcEndpoint';
 
 export default function Providers({
   children,
@@ -25,7 +26,7 @@ export default function Providers({
             rpcs: {
               'solana:mainnet': {
                 rpc: createSolanaRpc(
-                  `https://${process.env.NEXT_PUBLIC_RPC_URL}`,
+                  rpcEndpoint(),
                 ),
                 rpcSubscriptions: createSolanaRpcSubscriptions(
                   `${process.env.NEXT_PUBLIC_RPC_WS_URL}`,

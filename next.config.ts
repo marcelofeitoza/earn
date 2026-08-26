@@ -21,12 +21,70 @@ const withPWA = require('next-pwa')({
   ],
 });
 
+/**
+ * The Cloak demo (`/earn/cloak-demo`) runs Earn's real components against a
+ * local stack with no external services. Privy cannot initialise without a
+ * valid app id, so under this flag ONLY it is aliased to an offline shim -
+ * which is what lets the demo render the real `WalletDrawer` instead of a
+ * forked copy. Never set this in a deployed environment.
+ */
+const cloakDemo = process.env.NEXT_PUBLIC_CLOAK_DEMO === '1';
+
+// Cloak's CSP additions (GCS circuits host, relay origin, blob: workers for
+// in-browser proving) are only needed when the feature is actually on —
+// gated on the same flag the feature itself checks, so an unset/false
+// NEXT_PUBLIC_CLOAK_ENABLED yields byte-for-byte the original CSP.
+const cloakEnabled = process.env.NEXT_PUBLIC_CLOAK_ENABLED === 'true';
+
+// Both Cloak origins the browser talks to are only known at runtime, from
+// their own env vars — interpolated here rather than hardcoded so local and
+// staging hosts don't leak into a shipped CSP.
+const cloakOriginFromEnv = (value: string | undefined): string => {
+  if (!cloakEnabled || !value) return '';
+  try {
+    return ` ${new URL(value).origin}`;
+  } catch {
+    return '';
+  }
+};
+
+const cloakRelayOrigin = cloakOriginFromEnv(
+  process.env.NEXT_PUBLIC_CLOAK_RELAY_URL,
+);
+
+// The circuits host must be derived the same way, not hardcoded: pointing
+// NEXT_PUBLIC_CLOAK_CIRCUITS_URL at a non-GCS host (a mirror, a staging
+// bucket) would otherwise be silently blocked by CSP at proving time, with
+// no signal that the env var was the cause. `storage.googleapis.com` stays
+// in the list because that is where @cloak.dev/sdk's DEFAULT_CIRCUITS_URL
+// points when the env var is unset.
+const cloakCircuitsOrigin = cloakOriginFromEnv(
+  process.env.NEXT_PUBLIC_CLOAK_CIRCUITS_URL,
+);
+
+/**
+ * The demo talks to a validator and relay on loopback. Neither is in the
+ * production CSP (correctly — nothing in a deployed build should reach
+ * localhost), so the demo flag adds them. Both schemes and the websocket
+ * endpoint are needed: the RPC client upgrades to ws for subscriptions.
+ */
+const cloakDemoConnectSrc =
+  process.env.NEXT_PUBLIC_CLOAK_DEMO === '1'
+    ? ' http://127.0.0.1:8899 http://localhost:8899 ws://127.0.0.1:8900' +
+      ' ws://localhost:8900 http://127.0.0.1:5500 http://localhost:5500'
+    : '';
+
+const cloakConnectSrc = cloakEnabled
+  ? ` https://storage.googleapis.com${cloakRelayOrigin}${cloakCircuitsOrigin}`
+  : '';
+const cloakWorkerSrc = cloakEnabled ? ' blob:' : '';
+
 const baseCsp = `
   default-src 'self';
   script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.googletagmanager.com https://us-assets.i.posthog.com https://www.google-analytics.com https://challenges.cloudflare.com;
   style-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com https://us.posthog.com;
   img-src 'self' blob: data: https://res.cloudinary.com https://*.googleusercontent.com https://googletagmanager.com https://dl.airtable.com https://*.airtableusercontent.com;
-  connect-src 'self' blob:  https://auth.privy.io https://*.rpc.privy.systems https://api.mainnet-beta.solana.com https://api.devnet.solana.com https://api.testnet.solana.com https://us.i.posthog.com https://app.posthog.com https://internal-j.posthog.com https://us.posthog.com https://*.helius-rpc.com wss://mainnet.helius-rpc.com https://ipapi.co wss://earn-vibe-production.up.railway.app https://verify.walletconnect.com https://verify.walletconnect.org https://res.cloudinary.com https://api.cloudinary.com https://www.google-analytics.com https://privy.earn.superteam.fun;
+  connect-src 'self' blob:  https://auth.privy.io https://*.rpc.privy.systems https://api.mainnet-beta.solana.com https://api.devnet.solana.com https://api.testnet.solana.com https://us.i.posthog.com https://app.posthog.com https://internal-j.posthog.com https://us.posthog.com https://*.helius-rpc.com wss://mainnet.helius-rpc.com https://ipapi.co wss://earn-vibe-production.up.railway.app https://verify.walletconnect.com https://verify.walletconnect.org https://res.cloudinary.com https://api.cloudinary.com https://www.google-analytics.com https://privy.earn.superteam.fun${cloakConnectSrc}${cloakDemoConnectSrc};
   media-src 'self' blob: data: https://res.cloudinary.com;
   font-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com;
   object-src 'none';
@@ -35,7 +93,7 @@ const baseCsp = `
   child-src 'self' https://auth.privy.io https://verify.walletconnect.com https://verify.walletconnect.org https://privy.earn.superteam.fun https://loom.com https://www.loom.com;
   frame-src 'self' https://auth.privy.io https://*.sumsub.com https://verify.walletconnect.com https://verify.walletconnect.org https://www.youtube.com https://challenges.cloudflare.com https://privy.earn.superteam.fun https://res.cloudinary.com https://airtable.com https://*.airtable.com https://loom.com https://www.loom.com;
   frame-ancestors 'self' https://*.sumsub.com;
-  worker-src 'self';
+  worker-src 'self'${cloakWorkerSrc};
   manifest-src 'self';
   ${process.env.NODE_ENV === 'production' ? 'upgrade-insecure-requests;' : ''}
 `;
@@ -45,8 +103,20 @@ const csp = baseCsp.replace(/\s{2,}/g, ' ').trim();
 const nextConfig: NextConfig = {
   turbopack: {
     resolveAlias: {
+      ...(cloakDemo
+        ? {
+            '@privy-io/react-auth': './src/shims/demo/privy-react-auth.tsx',
+            '@privy-io/react-auth/solana':
+              './src/shims/demo/privy-react-auth-solana.ts',
+          }
+        : {}),
       '@walletconnect/logger': './src/shims/walletconnect-logger.ts',
       pino: 'pino/browser',
+      // @cloak.dev/sdk's proving path needs snarkjs/ffjavascript's browser
+      // ESM builds; their default (Node) entries pull in `web-worker`'s
+      // Node implementation, which crashes in the browser.
+      snarkjs: 'snarkjs/build/browser.esm.js',
+      ffjavascript: 'ffjavascript/build/browser.esm.js',
     },
   },
   poweredByHeader: false,

@@ -9,6 +9,7 @@ import {
 import { WalletModalProvider } from '@solana/wallet-adapter-react-ui';
 import { SolflareWalletAdapter } from '@solana/wallet-adapter-solflare';
 import { useMemo } from 'react';
+import { rpcEndpoint } from '@/features/wallet/utils/rpcEndpoint';
 
 export function SolanaWalletProvider({
   children,
@@ -17,7 +18,7 @@ export function SolanaWalletProvider({
 }) {
   const network = WalletAdapterNetwork.Mainnet;
 
-  const rpc = `https://${process.env.NEXT_PUBLIC_RPC_URL}`;
+  const rpc = rpcEndpoint();
 
   const endpoint = useMemo(() => rpc, [network]);
 

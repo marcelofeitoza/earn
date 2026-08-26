@@ -3,4 +3,6 @@ export type DrawerView =
   | 'withdraw'
   | 'success'
   | 'history'
-  | 'ata-confirm';
+  | 'ata-confirm'
+  | 'cloak-progress'
+  | 'cloak-unshield';

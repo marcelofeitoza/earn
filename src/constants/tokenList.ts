@@ -102,6 +102,19 @@ export async function getTokenBySymbol(symbol?: string | null) {
   return tokens.find((token) => token.tokenSymbol === symbol);
 }
 
+const getTokenByMintAddressSync = (mintAddress?: string | null) =>
+  tokenListState.find((token) => token.mintAddress === mintAddress);
+
+/** `getTokenBySymbol`'s counterpart for callers that only hold a mint. */
+export async function getTokenByMintAddress(mintAddress?: string | null) {
+  if (!mintAddress) return undefined;
+  const existingToken = getTokenByMintAddressSync(mintAddress);
+  if (existingToken) return existingToken;
+
+  const tokens = await loadTokenList();
+  return tokens.find((token) => token.mintAddress === mintAddress);
+}
+
 export function useTokenList(): Token[] {
   const tokens = useSyncExternalStore(
     subscribeToTokenList,

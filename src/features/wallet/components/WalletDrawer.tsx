@@ -1,8 +1,9 @@
 import { useMfaEnrollment, usePrivy } from '@privy-io/react-auth';
+import { Connection } from '@solana/web3.js';
 import { ArrowLeft, ArrowUpRight, CopyIcon, X } from 'lucide-react';
 import { useRouter } from 'next/router';
 import posthog from 'posthog-js';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 
 import { Button } from '@/components/ui/button';
@@ -15,10 +16,21 @@ import { cn } from '@/utils/cn';
 import { formatNumberWithSuffix } from '@/utils/formatNumberWithSuffix';
 import { truncatePublicKey } from '@/utils/truncatePublicKey';
 
+import {
+  cloakRpcEndpoint,
+  cloakRpcWsEndpoint,
+  isCloakEnabled,
+  isCloakPrivateBalanceEnabled,
+} from '@/features/wallet/cloak/config';
+import { useCloakWithdraw } from '@/features/wallet/cloak/useCloakWithdraw';
+import { useShieldedBalance } from '@/features/wallet/cloak/useShieldedBalance';
+
 import { type TokenAsset } from '../types/TokenAsset';
 import { type TxData } from '../types/TxData';
 import { type DrawerView } from '../types/WalletTypes';
 import { WalletActivity } from './activity/WalletActivity';
+import { CloakUnshieldFlow } from './cloak/CloakUnshieldFlow';
+import { ShieldedBalance } from './cloak/ShieldedBalance';
 import { TokenList } from './tokens/TokenList';
 import { WithdrawFundsFlow } from './withdraw/WithdrawFundsFlow';
 
@@ -52,6 +64,49 @@ export function WalletDrawer({
   const { showMfaEnrollmentModal } = useMfaEnrollment();
 
   const isMD = useBreakpoint('md');
+
+  // Resume banner: existence-only check (no signature prompt) for a Cloak
+  // private withdraw left pending by a previous session. `checkPending`
+  // reads `localStorage` directly, so it stays accurate across the drawer
+  // being re-opened without needing its own polling.
+  //
+  // `checkPending` is a no-op until Privy has produced a wallet, so `signer`
+  // MUST be in the dependency list: the drawer can be open before the wallet
+  // exists (`Header.tsx` opens it straight from a `#wallet` hash on mount,
+  // with no `ready` gate), and without re-running when the signer arrives the
+  // banner would silently never appear for exactly those users.
+  const cloakResumeCheck = useCloakWithdraw();
+  const cloakSigner = cloakResumeCheck.signer;
+  const { checkPending: checkCloakPending } = cloakResumeCheck;
+  useEffect(() => {
+    if (isOpen && view === 'main' && isCloakEnabled()) {
+      void checkCloakPending();
+    }
+  }, [isOpen, view, cloakSigner, checkCloakPending]);
+
+  // Shared shielded-balance state: hoisted here (rather than owned separately
+  // by `ShieldedBalance`/`CloakUnshieldFlow`) so both views read the same
+  // store instead of each running its own note scan/signature prompt.
+  const cloakConnection = useMemo(
+    () =>
+      new Connection(cloakRpcEndpoint(), {
+        commitment: 'confirmed',
+        wsEndpoint: cloakRpcWsEndpoint(),
+      }),
+    [],
+  );
+  const shieldedBalance = useShieldedBalance(cloakConnection);
+  const { refresh: refreshShieldedBalance } = shieldedBalance;
+  // `{ auto: true }` renders the cached balance immediately (no RPC) and only
+  // starts a real chain scan when the last one is older than
+  // `SHIELDED_SCAN_THROTTLE_MS`. Re-opening the drawer must not re-trigger a
+  // multi-thousand-call scan; the section's Refresh button bypasses this.
+  // Same `signer` dependency reasoning as the resume check above.
+  useEffect(() => {
+    if (isOpen && isCloakPrivateBalanceEnabled()) {
+      void refreshShieldedBalance({ auto: true });
+    }
+  }, [isOpen, cloakSigner, refreshShieldedBalance]);
 
   const handleBack = () => {
     setView('main');
@@ -200,6 +255,28 @@ export function WalletDrawer({
                 </div>
               )}
             </div>
+            {view === 'main' && cloakResumeCheck.hasPending && (
+              <div className={cn('py-3', padding)}>
+                <div className="border-brand-purple/30 bg-brand-purple/5 flex items-center justify-between gap-3 rounded-lg border px-4 py-3">
+                  <p className="text-xs font-medium text-slate-600">
+                    You have a private withdrawal in progress.
+                  </p>
+                  <Button
+                    size="sm"
+                    className={cn(
+                      'bg-brand-purple h-auto rounded-lg px-3 py-1.5 text-xs',
+                      user?.isPro && 'bg-zinc-700 hover:bg-zinc-800',
+                    )}
+                    onClick={() => setView('cloak-progress')}
+                  >
+                    Resume
+                  </Button>
+                </div>
+              </div>
+            )}
+            {view === 'main' && isCloakPrivateBalanceEnabled() && (
+              <ShieldedBalance {...shieldedBalance} setView={setView} />
+            )}
             {view === 'main' && (
               <>
                 <div
@@ -240,18 +317,30 @@ export function WalletDrawer({
                 <h2 className="text-sm font-medium text-slate-500">
                   {view === 'withdraw' && 'Withdraw Funds'}
                   {view === 'success' && 'Successfully Withdrawn'}
+                  {view === 'cloak-progress' && 'Private Withdrawal'}
+                  {view === 'cloak-unshield' && 'Withdraw to Public'}
                 </h2>
               </div>
             )}
             {view !== 'main' && (
               <div className={cn('flex-1 overflow-y-auto py-4', padding)}>
-                <WithdrawFundsFlow
-                  tokens={tokens || []}
-                  setView={setView}
-                  view={view}
-                  txData={txData}
-                  setTxData={setTxData}
-                />
+                {view === 'cloak-unshield' ? (
+                  <CloakUnshieldFlow
+                    connection={cloakConnection}
+                    balances={shieldedBalance.balances}
+                    isScanning={shieldedBalance.isScanning}
+                    setView={setView}
+                    setTxData={setTxData}
+                  />
+                ) : (
+                  <WithdrawFundsFlow
+                    tokens={tokens || []}
+                    setView={setView}
+                    view={view}
+                    txData={txData}
+                    setTxData={setTxData}
+                  />
+                )}
               </div>
             )}
             <p className="sticky bottom-0 mt-auto bg-white px-2 py-2 text-center text-xs text-slate-400 sm:text-sm">

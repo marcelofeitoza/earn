@@ -9,16 +9,20 @@ import {
 } from '@solana-program/token';
 import { TOKEN_2022_PROGRAM_ADDRESS } from '@solana-program/token-2022';
 import { address, type Signature } from '@solana/kit';
+import { Connection, PublicKey } from '@solana/web3.js';
 import { useQueryClient } from '@tanstack/react-query';
 import { isAxiosError } from 'axios';
 import bs58 from 'bs58';
 import { log } from 'next-axiom';
 import posthog from 'posthog-js';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 
-import { getTokenBySymbol } from '@/constants/tokenList';
+import {
+  getTokenByMintAddress,
+  getTokenBySymbol,
+} from '@/constants/tokenList';
 import { api } from '@/lib/api';
 import { useUser } from '@/store/user';
 import { classifySolanaError } from '@/utils/solanaTransactionHelpers';
@@ -33,6 +37,12 @@ import {
   withdrawFormSchema,
 } from '../../utils/withdrawFormSchema';
 import { ATAConfirmation } from './ATAConfirmation';
+import {
+  cloakRpcEndpoint,
+  cloakRpcWsEndpoint,
+} from '@/features/wallet/cloak/config';
+
+import { type CloakStartParams, CloakProgress } from './CloakProgress';
 import { TransactionDetails } from './TransactionDetails';
 import { WithdrawForm } from './WithdrawForm';
 
@@ -61,6 +71,30 @@ export function WithdrawFundsFlow({
   const { wallets } = useWallets();
   const { signAndSendTransaction } = useSignAndSendTransaction();
 
+  /**
+   * Base units -> the display amount the success screen shows, using the
+   * token's own decimals. Falls back to the raw value if the mint is not in the
+   * token list, which is still more useful than a blank row.
+   *
+   * Resolved through the same non-hook lookup `handleCloakWithdraw` already
+   * uses. A `useTokenList()` hook here would run on every render of this
+   * component, which the drawer mounts whether or not it is open.
+   */
+  const formatRawAmount = async (
+    amountRaw: string,
+    mint: string,
+  ): Promise<string> => {
+    const decimals = (await getTokenByMintAddress(mint))?.decimals;
+    if (decimals === undefined) return amountRaw;
+    const raw = BigInt(amountRaw);
+    const scale = 10n ** BigInt(decimals);
+    const fraction = (raw % scale)
+      .toString()
+      .padStart(decimals, '0')
+      .replace(/0+$/, '');
+    return fraction ? `${raw / scale}.${fraction}` : `${raw / scale}`;
+  };
+
   const form = useForm<WithdrawFormData>({
     resolver: zodResolver(withdrawFormSchema),
     defaultValues: {
@@ -75,6 +109,65 @@ export function WithdrawFundsFlow({
   const selectedToken = tokens.find(
     (token) => token.tokenAddress === form.watch('tokenAddress'),
   );
+
+  // Cloak private-withdraw branch. `cloakParams` is set right before jumping
+  // to the 'cloak-progress' view from a form submit with the toggle on; the
+  // "Resume" banner (WalletDrawer) jumps to the same view WITHOUT setting it,
+  // so CloakProgress can tell the two entry points apart (mode='start' vs
+  // mode='resume') without any extra prop threaded through WalletDrawer.
+  const [cloakParams, setCloakParams] = useState<{
+    startParams: CloakStartParams;
+    tokenAddress: string;
+    amount: string;
+    recipientAddress: string;
+  } | null>(null);
+
+  const cloakConnection = useMemo(
+    () =>
+      new Connection(cloakRpcEndpoint(), {
+        commitment: 'confirmed',
+        wsEndpoint: cloakRpcWsEndpoint(),
+      }),
+    [],
+  );
+
+  async function handleCloakWithdraw(
+    values: WithdrawFormData,
+  ): Promise<string> {
+    const tokenDetails = await getTokenBySymbol(selectedToken?.tokenSymbol);
+    const decimals = tokenDetails?.decimals ?? 9;
+    const amountRaw = BigInt(
+      Math.round(Number(values.amount) * 10 ** decimals),
+    );
+
+    setCloakParams({
+      startParams: {
+        mint: new PublicKey(values.tokenAddress),
+        amountRaw,
+        recipient: new PublicKey(values.recipientAddress),
+      },
+      tokenAddress: values.tokenAddress,
+      amount: values.amount,
+      recipientAddress: values.recipientAddress,
+    });
+    setView('cloak-progress');
+    return '';
+  }
+
+  // Small early conditional in front of the standard withdraw path -
+  // `checkATARequirement`/`handleWithdraw` below are otherwise untouched.
+  // The recipient's ATA is created by the relay on the private path (not
+  // Earn's server fee payer), so `checkATARequirement`'s server-paid ATA
+  // step must never run for a Cloak withdrawal.
+  async function onWithdrawSubmit(
+    values: WithdrawFormData,
+    isPrivate: boolean,
+  ): Promise<string> {
+    if (isPrivate) {
+      return handleCloakWithdraw(values);
+    }
+    return checkATARequirement(values);
+  }
 
   const detectTokenProgram = async (mintAddress: string) => {
     if (mintAddress === 'So11111111111111111111111111111111111111112') {
@@ -328,7 +421,7 @@ export function WithdrawFundsFlow({
         <WithdrawForm
           form={form}
           selectedToken={selectedToken}
-          onSubmit={checkATARequirement}
+          onSubmit={onWithdrawSubmit}
           tokens={tokens}
           isProcessing={isProcessing}
         />
@@ -345,6 +438,31 @@ export function WithdrawFundsFlow({
           }}
           ataCreationCost={ataCreationCost}
           isProcessing={isProcessing}
+        />
+      )}
+
+      {view === 'cloak-progress' && (
+        <CloakProgress
+          connection={cloakConnection}
+          mode={cloakParams ? 'start' : 'resume'}
+          startParams={cloakParams?.startParams}
+          onDone={(result) => {
+            // Read the details off the result, not off `cloakParams`: a resume
+            // never went through the form, so those params are null and the
+            // success screen would show blank "Sent to" / "Amount Sent" rows.
+            void (async () => {
+              setTxData({
+                signature: result.withdrawSig,
+                tokenAddress: result.mint,
+                amount: await formatRawAmount(result.amountRaw, result.mint),
+                recipientAddress: result.recipient,
+                timestamp: Date.now(),
+                type: 'Withdrawn',
+              });
+              setCloakParams(null);
+              setView('success');
+            })();
+          }}
         />
       )}
 
