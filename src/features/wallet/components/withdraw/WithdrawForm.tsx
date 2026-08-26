@@ -20,6 +20,8 @@ import { useTokenByMintAddress } from '@/constants/tokenList';
 
 import {
   estimateCloakFee,
+  estimateCloakNetAmount,
+  isCloakAmountAboveFee,
   isCloakEnabled,
   isCloakSupportedMint,
 } from '@/features/wallet/cloak/config';
@@ -69,6 +71,23 @@ export const WithdrawForm = ({
     Number(estimatedFeeRaw) /
     10 ** decimals
   ).toLocaleString(undefined, { maximumFractionDigits: decimals });
+  const netAmountDisplay = (
+    (selectedMint && amountRaw > 0n
+      ? Number(estimateCloakNetAmount(amountRaw, selectedMint))
+      : 0) /
+    10 ** decimals
+  ).toLocaleString(undefined, { maximumFractionDigits: decimals });
+  // The Cloak fee is taken out of the amount released from the pool, so an
+  // amount at or below the fee leaves the recipient nothing and is rejected
+  // by `runPrivateWithdraw`'s preflight. For native SOL the fixed component
+  // alone is 0.005 SOL, so this is reachable with realistic inputs - block
+  // the submit instead of letting the user discover it after signing.
+  const cloakFeeSwallowsAmount =
+    !!selectedMint &&
+    amountRaw > 0n &&
+    !isCloakAmountAboveFee(amountRaw, selectedMint);
+  const blockedByCloakFee =
+    isPrivateAvailable && isPrivateWithdraw && cloakFeeSwallowsAmount;
 
   return (
     <Form {...form}>
@@ -183,10 +202,21 @@ export const WithdrawForm = ({
                   <InfoIcon className="h-3.5 w-3.5 text-slate-400" />
                 </Tooltip>
               </div>
-              {isPrivateWithdraw && amountRaw > 0n && (
-                <p className="text-xs text-slate-500">
-                  Estimated fee: ~{estimatedFeeDisplay}{' '}
-                  {selectedToken?.tokenSymbol}
+              {isPrivateWithdraw &&
+                amountRaw > 0n &&
+                !cloakFeeSwallowsAmount && (
+                  <p className="text-xs text-slate-500">
+                    Estimated fee: ~{estimatedFeeDisplay}{' '}
+                    {selectedToken?.tokenSymbol} · recipient receives ~
+                    {netAmountDisplay} {selectedToken?.tokenSymbol}
+                  </p>
+                )}
+              {isPrivateWithdraw && cloakFeeSwallowsAmount && (
+                <p className="text-destructive text-xs font-medium">
+                  The ~{estimatedFeeDisplay} {selectedToken?.tokenSymbol}{' '}
+                  private-withdrawal fee is larger than this amount - the
+                  recipient would receive nothing. Withdraw more, or turn off
+                  private withdrawal.
                 </p>
               )}
             </div>
@@ -205,6 +235,7 @@ export const WithdrawForm = ({
             !form.formState.isValid ||
             form.formState.isSubmitting ||
             hasInsufficientBalance ||
+            blockedByCloakFee ||
             isProcessing
           }
         >

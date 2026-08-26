@@ -24,7 +24,12 @@ import {
 import { useTokenLookup } from '@/constants/tokenList';
 import { cn } from '@/utils/cn';
 
-import { estimateCloakFee, WSOL_MINT_ADDRESS } from '../../cloak/config';
+import {
+  estimateCloakFee,
+  estimateCloakNetAmount,
+  isCloakAmountAboveFee,
+  WSOL_MINT_ADDRESS,
+} from '../../cloak/config';
 import { type ShieldedMintBalance } from '../../cloak/shieldedBalance';
 import {
   type StartUnshieldParams,
@@ -55,7 +60,7 @@ const STAGES = [
 function stageIndexFor(status: string): number {
   const index = STAGES.findIndex((stage) => stage.key === status);
   if (index !== -1) return index;
-  if (status === 'success') return STAGES.length;
+  if (status === 'success' || status === 'recovered') return STAGES.length;
   return -1;
 }
 
@@ -78,9 +83,19 @@ export function CloakUnshieldFlow({
   setView,
   setTxData,
 }: CloakUnshieldFlowProps) {
-  const { state, unshield, reset } = useCloakUnshield();
+  const { state, hasPending, checkPending, resolvePending, unshield, reset } =
+    useCloakUnshield();
   const { getByMintAddress } = useTokenLookup();
   const lastParamsRef = useRef<StartUnshieldParams | null>(null);
+
+  // A pre-spend checkpoint left by a crashed/abandoned unshield means we do
+  // not know whether those notes are already nullified on chain. Starting a
+  // new spend over it would either double-spend or lose the record, so this
+  // view refuses to show the form until it is settled - see
+  // `unshieldFromStore.ts`'s `resolvePendingCloakUnshield`.
+  useEffect(() => {
+    void checkPending();
+  }, [checkPending]);
 
   const spendable = useMemo(
     () => balances.filter((balance) => balance.amount > 0n),
@@ -126,6 +141,24 @@ export function CloakUnshieldFlow({
     Number(estimatedFeeRaw) /
     10 ** decimals
   ).toLocaleString(undefined, { maximumFractionDigits: decimals });
+  const selectedMint = selectedMintAddress
+    ? new PublicKey(selectedMintAddress)
+    : null;
+  const netAmountRaw =
+    selectedMint && amountRaw > 0n
+      ? estimateCloakNetAmount(amountRaw, selectedMint)
+      : 0n;
+  const netAmountDisplay = (
+    Number(netAmountRaw) /
+    10 ** decimals
+  ).toLocaleString(undefined, { maximumFractionDigits: decimals });
+  // The fee is taken out of what the pool releases, so an amount at or below
+  // the fee sends the recipient nothing. `unshieldFromStore` rejects this too;
+  // catching it here avoids burning a proving round-trip to learn it.
+  const feeSwallowsAmount =
+    !!selectedMint &&
+    amountRaw > 0n &&
+    !isCloakAmountAboveFee(amountRaw, selectedMint);
 
   useEffect(() => {
     if (state.status === 'success') {
@@ -203,22 +236,84 @@ export function CloakUnshieldFlow({
           })}
         </div>
 
-        {state.status === 'error' ? (
+        {state.status === 'recovered' ? (
+          <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+            <p className="text-sm font-medium text-slate-800">
+              {state.outcome === 'settled'
+                ? 'That withdrawal had already gone through'
+                : state.outcome === 'not-submitted'
+                  ? 'That withdrawal never went through'
+                  : "We couldn't confirm that withdrawal yet"}
+            </p>
+            <p className="text-xs text-slate-600">
+              {state.outcome === 'settled'
+                ? 'Your private balance has been brought back in sync with the chain, including any change from that withdrawal.'
+                : state.outcome === 'not-submitted'
+                  ? 'Your private balance is untouched and those funds are still yours to withdraw. You can start the withdrawal again.'
+                  : "The relay is still catching up, so we can't yet tell whether it landed. Nothing has been changed. Try again shortly."}
+            </p>
+            <Button className="w-full" onClick={reset}>
+              Back to withdrawal
+            </Button>
+          </div>
+        ) : state.status === 'error' ? (
           <div className="space-y-3 rounded-lg border border-red-100 bg-red-50 px-4 py-3">
             <p className="text-sm font-medium text-red-800">
               Private withdrawal failed
             </p>
             <p className="text-xs text-red-700">{state.message}</p>
-            <Button className="w-full" onClick={handleRetry}>
-              <RotateCw className="mr-2 h-4 w-4" />
-              Retry
-            </Button>
+            {hasPending ? (
+              <>
+                <p className="text-xs text-red-700">
+                  This withdrawal may have been submitted before it failed, so
+                  retrying could spend the same funds twice. Check what actually
+                  happened first.
+                </p>
+                <Button
+                  className="w-full"
+                  onClick={() => void resolvePending({ connection })}
+                >
+                  <RotateCw className="mr-2 h-4 w-4" />
+                  Check what happened
+                </Button>
+              </>
+            ) : (
+              <Button className="w-full" onClick={handleRetry}>
+                <RotateCw className="mr-2 h-4 w-4" />
+                Retry
+              </Button>
+            )}
           </div>
         ) : (
           <p className="text-center text-xs text-slate-400">
             Keep this window open until your private withdrawal finishes.
           </p>
         )}
+      </div>
+    );
+  }
+
+  if (hasPending) {
+    return (
+      <div className="space-y-4 py-4">
+        <div className="space-y-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3">
+          <p className="text-sm font-medium text-amber-900">
+            An earlier withdrawal was left unfinished
+          </p>
+          <p className="text-xs text-amber-800">
+            A previous withdrawal from your private balance was submitted but
+            never finished recording locally, so we don&apos;t yet know whether
+            it went through. We need to check the chain before you withdraw
+            again - starting a new one now could try to spend the same funds
+            twice.
+          </p>
+          <Button
+            className="w-full"
+            onClick={() => void resolvePending({ connection })}
+          >
+            Check what happened
+          </Button>
+        </div>
       </div>
     );
   }
@@ -317,21 +412,40 @@ export function CloakUnshieldFlow({
             />
           </div>
           {selectedBalance && !hasInsufficientBalance && (
-            <div className="flex justify-between text-xs font-medium text-slate-500">
-              <span>
-                Private balance: {availableAmount.toLocaleString()}{' '}
-                {tokenMetadata?.tokenSymbol}
-              </span>
-              {amountRaw > 0n && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs font-medium text-slate-500">
                 <span>
-                  Fee: ~{estimatedFeeDisplay} {tokenMetadata?.tokenSymbol}
+                  Private balance: {availableAmount.toLocaleString()}{' '}
+                  {tokenMetadata?.tokenSymbol}
                 </span>
+                {amountRaw > 0n && (
+                  <span>
+                    Fee: ~{estimatedFeeDisplay} {tokenMetadata?.tokenSymbol}
+                  </span>
+                )}
+              </div>
+              {/* The fee comes out of the amount, so the number the user typed
+                  is NOT what the recipient gets. Showing both avoids a
+                  surprise that is large for small SOL amounts, where the fixed
+                  fee component alone is 0.005 SOL. */}
+              {amountRaw > 0n && !feeSwallowsAmount && (
+                <div className="text-xs font-medium text-slate-500">
+                  Recipient receives: ~{netAmountDisplay}{' '}
+                  {tokenMetadata?.tokenSymbol}
+                </div>
               )}
             </div>
           )}
           {hasInsufficientBalance && (
             <p className="text-destructive text-xs font-medium">
               Insufficient private balance
+            </p>
+          )}
+          {!hasInsufficientBalance && feeSwallowsAmount && (
+            <p className="text-destructive text-xs font-medium">
+              The {estimatedFeeDisplay} {tokenMetadata?.tokenSymbol} fee is
+              larger than this amount - the recipient would receive nothing.
+              Withdraw more.
             </p>
           )}
         </div>
@@ -368,7 +482,11 @@ export function CloakUnshieldFlow({
         <Button
           type="submit"
           className="w-full font-semibold"
-          disabled={!form.formState.isValid || hasInsufficientBalance}
+          disabled={
+            !form.formState.isValid ||
+            hasInsufficientBalance ||
+            feeSwallowsAmount
+          }
         >
           Withdraw Privately
         </Button>

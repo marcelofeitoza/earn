@@ -1,4 +1,4 @@
-import { bytesToHex, hexToBytes } from '@cloak.dev/sdk';
+import { bytesToHex, hexToBytes } from './hex';
 
 /**
  * AES-256-GCM encryption for the pending private-withdraw record (D2,
@@ -10,6 +10,10 @@ import { bytesToHex, hexToBytes } from '@cloak.dev/sdk';
  * neither `signMessage` nor the connected wallet at all. Encrypting it at
  * rest means a bare localStorage/device read (XSS, a malicious extension, a
  * stolen device backup) is no longer enough to steal the shielded note.
+ *
+ * This module is deliberately free of any `@cloak.dev/sdk` import (it uses
+ * `./hex` instead of the SDK's identical helpers) so the note/pending stores
+ * built on it stay outside the SDK's bundle graph - see `config.ts`.
  *
  * Key: AES-256-GCM via WebCrypto (`crypto.subtle`, available in both the
  * browser and Node 20+, so this file needs no polyfill for either the app or

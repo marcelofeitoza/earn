@@ -1,7 +1,9 @@
 import {
-  bigintToHex,
+  createRecoverableDepositUtxo,
   createUtxo,
   createZeroUtxo,
+  getNkFromUtxoPrivateKey,
+  randomDepositNoteSalt,
   setCircuitsPath,
   transact,
   type MerkleTree,
@@ -10,25 +12,45 @@ import {
   type UtxoKeypair,
 } from '@cloak.dev/sdk';
 import { type Connection, type Keypair, type PublicKey } from '@solana/web3.js';
-import nacl from 'tweetnacl';
 
 import { getCloakConfig, shouldUseChainRootForProof } from './config';
+import { hexToBytes } from './hex';
 import { type CloakReceivingAddress } from './keys';
+import { assertCloakSdkConstants } from './sdkConstants';
 
 /**
- * Sponsor-side, recipient-directed shield deposit: a funded Node keypair
- * (models Earn paying a winner) deposits straight into a note owned by a
- * `CloakReceivingAddress` it never needs spend authority over, and embeds a
- * compact encrypted blob on-chain so the winner can later discover it via
- * `shieldedScan.ts`. Ports the PROVEN recipe from
- * `shielded-payout-spike/spike.ts` (see memory
- * `recipient_directed_shielded_delivery.md`). Framework-free, Node-only
- * (`depositorKeypair`, not a wallet-adapter signer) - matches the spike and
- * this file's driver/sponsor-ingress-demo callers.
+ * Sponsor-side delivery of a shielded payment to a winner: the sponsor (Earn,
+ * paying out a bounty) moves funds into the winner's shielded balance without
+ * ever holding spend authority over the resulting note.
  *
- * This module also OWNS the compact note wire codec (encrypt here, decrypt
- * + chain-scan extraction re-exported for `shieldedScan.ts` to import) so
- * the format's two halves stay next to each other instead of drifting.
+ * ⚠️ REWRITTEN FOR v3 (ceremony-2026-08-07), AND IT IS NOW TWO TRANSACTIONS.
+ *
+ * The previous implementation did this in ONE deposit: it built a
+ * winner-owned output and attached a 112-byte envelope via
+ * `TransactOptions.encryptedNotes`. v3 forbids that. The relay accepts a
+ * recipient-delivery envelope on a SHIELD-TO-SHIELD SEND ONLY
+ * (`public_amount == 0`) and rejects the field outright on a deposit - so the
+ * old single-transaction ingress would have produced a winner-owned note with
+ * NO discovery carrier: valid, spendable, and permanently invisible to its
+ * owner. Funds would look delivered and be unreachable.
+ *
+ * The v3 shape is therefore:
+ *
+ *   1. DEPOSIT into a note the SPONSOR owns, anchored to the sponsor's own
+ *      `nk` so it is recoverable if step 2 never runs.
+ *   2. SEND that note shield-to-shield to the winner, with
+ *      `recipientViewingPublicKey` set, which is what makes the relay publish
+ *      the CLKD1 carrier the winner's scan can find.
+ *
+ * ⚠️ CONSEQUENCES A CALLER MUST DECIDE ON - this is why it still has no caller:
+ *   - Two transactions, two fee events, and a window between them where the
+ *     sponsor transiently holds the winner's funds in its own shielded
+ *     balance. A crash between 1 and 2 leaves them there, recoverable by the
+ *     sponsor's `nk` but NOT delivered.
+ *   - The sponsor needs its own Cloak identity (an `nk`), which is new custody
+ *     surface Earn does not have today.
+ *
+ * See `CLOAK_MERGE_CHECKLIST.md` § "Blocked on a separate change".
  */
 
 const circuitsUrl = getCloakConfig().circuitsUrl;
@@ -36,155 +58,15 @@ if (circuitsUrl) {
   setCircuitsPath(circuitsUrl);
 }
 
-// ---- Compact recipient-directed note wire format ----------------------------
-//
-// plaintext = amount (8B LE) || blinding (32B BE)              = 40 bytes
-// wire      = ephemeral_pk (32) || nonce (24) || ciphertext(56) = 112 bytes
-//
-// Fits the relay's 255-byte chain-notes envelope (`transaction_builder.rs`
-// `append_chain_notes_envelope`, u8 note_len) - the stock
-// `encryptNoteForRecipient` NoteData JSON blob (~606B) does not and is
-// rejected on-chain. PROVEN recipe - see memory
-// `recipient_directed_shielded_delivery.md` and `shielded-payout-spike/spike.ts`.
-
-export const COMPACT_NOTE_WIRE_BYTES = 112;
-
-function u64le(value: bigint): Uint8Array {
-  const bytes = new Uint8Array(8);
-  let remaining = value;
-  for (let i = 0; i < 8; i++) {
-    bytes[i] = Number(remaining & 0xffn);
-    remaining >>= 8n;
-  }
-  return bytes;
-}
-
-function readU64le(bytes: Uint8Array, offset: number): bigint {
-  let value = 0n;
-  for (let i = 7; i >= 0; i--) {
-    value = (value << 8n) | BigInt(bytes[offset + i] ?? 0);
-  }
-  return value;
-}
-
-function be32(value: bigint): Uint8Array {
-  const hex = value.toString(16).padStart(64, '0').slice(-64);
-  const out = new Uint8Array(32);
-  for (let i = 0; i < 32; i++) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
-
-function readBe32(bytes: Uint8Array, offset: number): bigint {
-  let value = 0n;
-  for (let i = 0; i < 32; i++) {
-    value = (value << 8n) | BigInt(bytes[offset + i] ?? 0);
-  }
-  return value;
-}
-
-/** Encrypts `(amount, blinding)` to `recipientPvk` (X25519 public view key). */
-export function encryptCompactNoteForRecipient(
-  amount: bigint,
-  blinding: bigint,
-  recipientPvk: Uint8Array,
-): Uint8Array {
-  const ephemeral = nacl.box.keyPair();
-  const shared = nacl.box.before(recipientPvk, ephemeral.secretKey);
-  const plaintext = new Uint8Array(40);
-  plaintext.set(u64le(amount), 0);
-  plaintext.set(be32(blinding), 8);
-  const nonce = nacl.randomBytes(nacl.box.nonceLength);
-  const ciphertext = nacl.secretbox(plaintext, nonce, shared);
-  const wire = new Uint8Array(32 + 24 + ciphertext.length);
-  wire.set(ephemeral.publicKey, 0);
-  wire.set(nonce, 32);
-  wire.set(ciphertext, 56);
-  return wire;
-}
-
-export interface DecryptedCompactNote {
-  readonly amount: bigint;
-  readonly blinding: bigint;
-}
-
-/**
- * Attempts to decrypt a candidate wire blob with `viewSecretKey` (X25519
- * secret half of the recipient's public view key). Returns `null` (never
- * throws) on any framing/auth failure - the caller trial-decrypts many
- * unrelated candidates and most will legitimately not belong to it.
- */
-export function decryptCompactNoteFromWire(
-  wire: Uint8Array,
-  viewSecretKey: Uint8Array,
-): DecryptedCompactNote | null {
-  if (wire.length < 56 + 16) return null;
-  try {
-    const ephemeralPk = wire.slice(0, 32);
-    const nonce = wire.slice(32, 56);
-    const ciphertext = wire.slice(56);
-    const shared = nacl.box.before(ephemeralPk, viewSecretKey);
-    const plaintext = nacl.secretbox.open(ciphertext, nonce, shared);
-    if (!plaintext || plaintext.length !== 40) return null;
-    return {
-      amount: readU64le(plaintext, 0),
-      blinding: readBe32(plaintext, 8),
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Pulls candidate compact-blob wires out of one instruction's raw data, per
- * the relay's chain-notes envelope framing: `[0x02, count, len, bytes...]`
- * (`CHAIN_NOTES_OFFSET_TRANSACT`). Pure/offline - `shieldedScan.ts` calls
- * this per instruction of every scanned transaction.
- */
-export function extractCandidateBlobsFromInstructionData(
-  data: Uint8Array,
-): Uint8Array[] {
-  const wires: Uint8Array[] = [];
-  if (data.length < 2) return wires;
-  for (let start = 0; start < data.length - 2; start++) {
-    if (data[start] !== 0x02) continue;
-    const count = data[start + 1];
-    if (count === undefined || count < 1 || count > 4) continue;
-    let offset = start + 2;
-    let framingOk = true;
-    const found: Uint8Array[] = [];
-    for (let i = 0; i < count; i++) {
-      if (offset + 1 > data.length) {
-        framingOk = false;
-        break;
-      }
-      const len = data[offset];
-      offset += 1;
-      if (len === undefined || offset + len > data.length) {
-        framingOk = false;
-        break;
-      }
-      found.push(data.slice(offset, offset + len));
-      offset += len;
-    }
-    if (framingOk && found.length === count) {
-      wires.push(...found);
-      break;
-    }
-  }
-  return wires;
-}
-
-// ---- Sponsor-side deposit ----------------------------------------------------
-
 export interface SponsorShieldParams {
   readonly connection: Connection;
   readonly programId: PublicKey;
   readonly relayUrl: string;
-  /** Node-side depositor (fresh/funded keypair) - matches the proven spike's sponsor model. */
+  /** Node-side depositor. Also the transient owner between step 1 and step 2. */
   readonly sponsorKeypair: Keypair;
-  /** PUBLIC-ONLY - opaque to this function, never inspected for private material. */
+  /** The sponsor's own Cloak UTXO keypair - owns the intermediate note. */
+  readonly sponsorUtxoKeypair: UtxoKeypair;
+  /** PUBLIC-ONLY - never inspected for private material. */
   readonly winnerAddress: CloakReceivingAddress;
   readonly mint: PublicKey;
   readonly amountRaw: bigint;
@@ -192,10 +74,16 @@ export interface SponsorShieldParams {
 }
 
 export interface SponsorShieldResult {
-  readonly signature: string;
-  readonly commitmentHex: string;
-  readonly blobBytes: number;
-  /** Pass as `cachedMerkleTree` to a following spend to skip a relay refetch. */
+  /** Step 1: the sponsor's own deposit. */
+  readonly depositSignature: string;
+  /** Step 2: the shield-to-shield send that actually delivers to the winner. */
+  readonly deliverySignature: string;
+  /**
+   * Salt anchoring the intermediate sponsor-owned note. Persist it until
+   * `deliverySignature` is confirmed: if step 2 fails, this is what lets the
+   * sponsor recover the funds rather than stranding them.
+   */
+  readonly intermediateNoteSalt: bigint;
   readonly merkleTree: MerkleTree | undefined;
 }
 
@@ -207,65 +95,88 @@ export async function sponsorShieldToWinner(
     programId,
     relayUrl,
     sponsorKeypair,
+    sponsorUtxoKeypair,
     winnerAddress,
     mint,
     amountRaw,
     onProgress,
   } = params;
 
-  // Recipient (winner-owned) output UTXO: keypair.privateKey = 0n - the
-  // sponsor never learns or needs the winner's UTXO private key, only the
-  // public field-element publicKey shared in winnerAddress.
-  const winnerUtxoPubkey = BigInt(winnerAddress.utxo_pubkey);
-  const recipientKeypair: UtxoKeypair = {
-    privateKey: 0n,
-    publicKey: winnerUtxoPubkey,
+  assertCloakSdkConstants();
+
+  const baseOptions = {
+    connection,
+    programId,
+    relayUrl,
+    depositorKeypair: sponsorKeypair,
+    walletPublicKey: sponsorKeypair.publicKey,
+    // Let the SDK register the sponsor's viewing key before intake. v3 requires
+    // it: the relay answers "Authenticated sender has no registered viewing
+    // key" otherwise. `enforceViewingKeyRegistration: false` used to sit here
+    // and does NOT exempt the caller - it only stops the SDK registering.
+    // `depositorKeypair` above is what the registration signs with.
+    useChainRootForProof: shouldUseChainRootForProof(relayUrl),
+    onProgress,
   };
-  const outputUtxo: Utxo = await createUtxo(amountRaw, recipientKeypair, mint);
 
-  const winnerPvk = Uint8Array.from(Buffer.from(winnerAddress.pvk_hex, 'hex'));
-  const wire = encryptCompactNoteForRecipient(
+  // ---- Step 1: deposit into a sponsor-owned, sponsor-recoverable note ----
+  onProgress?.('depositing');
+  const sponsorNk = getNkFromUtxoPrivateKey(sponsorUtxoKeypair.privateKey);
+  const { utxo: intermediate, noteSalt } = await createRecoverableDepositUtxo(
     amountRaw,
-    outputUtxo.blinding,
-    winnerPvk,
+    sponsorNk,
+    mint,
+    randomDepositNoteSalt(),
   );
-  if (wire.length > 255) {
-    throw new Error(
-      `Compact note wire (${wire.length}B) exceeds the relay's 255-byte chain-notes envelope limit.`,
-    );
-  }
-  const blobBase64 = Buffer.from(wire).toString('base64');
 
-  const zeroInput = await createZeroUtxo(mint);
-  const result: TransactResult = await transact(
+  const deposit: TransactResult = await transact(
     {
-      inputUtxos: [zeroInput],
-      outputUtxos: [outputUtxo],
+      inputUtxos: [await createZeroUtxo(mint)],
+      outputUtxos: [intermediate],
       externalAmount: amountRaw,
       depositor: sponsorKeypair.publicKey,
     },
     {
-      connection,
-      programId,
-      relayUrl,
-      depositorKeypair: sponsorKeypair,
-      walletPublicKey: sponsorKeypair.publicKey,
-      encryptedNotes: [blobBase64],
-      enforceViewingKeyRegistration: false,
-      useChainRootForProof: shouldUseChainRootForProof(relayUrl),
-      onProgress,
+      ...baseOptions,
+      chainNoteViewingKeyNk: sponsorNk,
+      chainNoteSalt: noteSalt,
     },
   );
 
-  const commitment = result.outputUtxos[0]?.commitment;
-  if (commitment === undefined) {
-    throw new Error('Sponsor deposit returned no output commitment.');
+  const deposited = deposit.outputUtxos[0];
+  if (!deposited) {
+    throw new Error('Sponsor deposit returned no output UTXO.');
   }
 
+  // ---- Step 2: shield-to-shield send, carrying the winner's envelope ----
+  onProgress?.('delivering');
+  const winnerOutput: Utxo = await createUtxo(
+    amountRaw,
+    // The sponsor never learns the winner's UTXO private key - only the public
+    // field element the commitment binds to.
+    { privateKey: 0n, publicKey: BigInt(winnerAddress.utxo_pubkey) },
+    mint,
+  );
+
+  const delivery: TransactResult = await transact(
+    {
+      inputUtxos: [deposited],
+      outputUtxos: [winnerOutput],
+      // A send releases nothing publicly. This is precisely the condition the
+      // relay requires before it will publish a delivery carrier.
+      externalAmount: 0n,
+    },
+    {
+      ...baseOptions,
+      cachedMerkleTree: deposit.merkleTree,
+      recipientViewingPublicKey: hexToBytes(winnerAddress.viewing_pubkey_hex),
+    },
+  );
+
   return {
-    signature: result.signature,
-    commitmentHex: bigintToHex(commitment),
-    blobBytes: wire.length,
-    merkleTree: result.merkleTree,
+    depositSignature: deposit.signature,
+    deliverySignature: delivery.signature,
+    intermediateNoteSalt: noteSalt,
+    merkleTree: delivery.merkleTree,
   };
 }

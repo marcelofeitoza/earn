@@ -1,130 +1,102 @@
 import {
-  bigintToHex,
   computeUtxoCommitment,
-  fetchCommitments,
+  getNkFromUtxoPrivateKey,
+  scanRecipientDeliveryNotes,
   verifyUtxos,
-  type Utxo,
+  type DeliveredNote,
 } from '@cloak.dev/sdk';
-import { type Connection, type PublicKey } from '@solana/web3.js';
+import { type Connection, PublicKey } from '@solana/web3.js';
 
+import { bigintToHex } from './hex';
 import { type CloakKeys } from './keys';
+import { commitmentHexOf, storedNoteToUtxo } from './noteCodec';
 import {
-  commitmentHexOf,
-  getLastScannedSlot,
   listUnspentNotes,
   loadNoteStore,
   markSpent,
-  saveNoteStore,
-  setLastScannedSlot,
-  storedNoteToUtxo,
+  mutateNoteStore,
   upsertNotes,
-  utxoToStoredNote,
   type NoteStorageBackend,
   type StoredCloakNote,
 } from './noteStore';
-import {
-  decryptCompactNoteFromWire,
-  extractCandidateBlobsFromInstructionData,
-} from './sponsorShield';
+import { assertCloakSdkConstants } from './sdkConstants';
 
 /**
- * Incremental winner-side discovery: scans the shield-pool program's
- * transactions for compact recipient-directed blobs (`sponsorShield.ts`'s
- * wire format), trial-decrypts each with the winner's view key, and
- * reconciles tracked-unspent notes against on-chain nullifier state (a note
- * may have been spent from another device/session). Framework-free - takes
- * RPC/relay URLs + `CloakKeys` + a `NoteStorageBackend`, no `window`/React.
+ * Winner-side discovery of shielded notes, and reconciliation of tracked notes
+ * against on-chain nullifier state.
  *
- * NOT a genesis scan: `backfillFloorSlot` bounds a wallet's first-ever scan,
- * and every later call resumes from the persisted per-mint cursor
- * (`noteStore.ts`'s `cursorByMint`) instead of re-walking history.
+ * ⚠️ REWRITTEN FOR v3 (ceremony-2026-08-07). The previous implementation walked
+ * `getSignaturesForAddress` over the shield-pool program, pulled candidate
+ * blobs out of raw instruction data framed as `[0x02, count, len, ...]`, and
+ * trial-decrypted each with the Cloak keypair's public view key. Every part of
+ * that is wrong against v3:
+ *
+ *   - Recipient-addressed notes are no longer embedded in the transact
+ *     instruction. The relay publishes them to a dedicated registry as a
+ *     "CLKD1" SPL Memo on a transaction touching the `cloak_delivery_registry`
+ *     PDA, which is what makes them enumerable at all.
+ *   - The envelope is sealed to `deriveViewingKeyFromNk(nk).publicKey` - the
+ *     incoming viewing base - not to `cloakKeyPair.view.pvk_hex`.
+ *   - The registry's declared commitment is written by the relay and is NOT
+ *     covered by the envelope's Poly1305 tag, so a carrier can claim any
+ *     commitment. Only recomputing `Poseidon(amount, ownerPubkey, blinding,
+ *     mint)` binds it; the SDK does that when given `ownerUtxoPublicKey`, and
+ *     this module requires that verification before accepting a note.
+ *
+ * So discovery is now the SDK's `scanRecipientDeliveryNotes` rather than a
+ * hand-rolled sweep. That also removes the per-mint pagination, the signature
+ * cursor, and the transaction batching this file used to own: the registry is
+ * a much smaller keyspace than the program's whole history, and the SDK owns
+ * the traversal.
  */
-
-const DEFAULT_SIGNATURE_PAGE_SIZE = 1000;
-const DEFAULT_MAX_SIGNATURES = 2000;
-
-// ---- Pure helpers (unit-testable without RPC) --------------------------------
-
-interface SignatureEntry {
-  readonly signature: string;
-  readonly slot: number;
-  readonly err: unknown;
-}
-
-interface PartitionedSignaturePage {
-  readonly candidates: readonly { signature: string; slot: number }[];
-  readonly reachedFloor: boolean;
-}
-
-/**
- * Given one page of signatures (newest-first, as `getSignaturesForAddress`
- * returns) and the slot floor to scan down to, splits out the entries newer
- * than the floor (worth fetching + decrypting) and reports whether this
- * page's tail reached the floor (so the caller can stop paging).
- */
-function partitionSignaturePage(
-  page: readonly SignatureEntry[],
-  floorSlot: number,
-): PartitionedSignaturePage {
-  const candidates: { signature: string; slot: number }[] = [];
-  let reachedFloor = false;
-  for (const entry of page) {
-    if (entry.slot <= floorSlot) {
-      reachedFloor = true;
-      break;
-    }
-    if (entry.err) continue;
-    candidates.push({ signature: entry.signature, slot: entry.slot });
-  }
-  return { candidates, reachedFloor };
-}
-
-/**
- * Decides the cursor to persist after a scan pass. On a wallet's first-ever
- * scan (`currentCursorSlot === 0`), the effective floor is the caller-chosen
- * `backfillFloorSlot`, never genesis. The cursor only advances when the scan
- * actually `reachedFloor` - a budget-exhausted partial scan leaves the
- * cursor untouched so the next call retries the same window instead of
- * silently skipping unscanned history.
- */
-function nextCursorSlot(params: {
-  readonly currentCursorSlot: number;
-  readonly backfillFloorSlot: number;
-  readonly newestObservedSlot: number | null;
-  readonly reachedFloor: boolean;
-}): number {
-  const {
-    currentCursorSlot,
-    backfillFloorSlot,
-    newestObservedSlot,
-    reachedFloor,
-  } = params;
-  if (!reachedFloor || newestObservedSlot === null) return currentCursorSlot;
-  return Math.max(currentCursorSlot, backfillFloorSlot, newestObservedSlot);
-}
-
-// ---- RPC-backed discovery -----------------------------------------------------
 
 export interface ShieldedScanParams {
   readonly connection: Connection;
-  readonly relayUrl: string;
   readonly programId: PublicKey;
-  readonly mint: PublicKey;
+  /** Pool mints to resolve discovered notes against. */
+  readonly mints: readonly PublicKey[];
   readonly keys: CloakKeys;
   readonly walletAddress: string;
   readonly store: NoteStorageBackend;
-  /** Slot to start from on this wallet's first-ever scan. Never defaults to genesis. */
-  readonly backfillFloorSlot: number;
-  readonly maxSignatures?: number;
-  readonly onProgress?: (scannedSignatures: number) => void;
+  readonly onProgress?: (status: string) => void;
 }
 
 export interface ShieldedScanResult {
   readonly newNotesFound: number;
   readonly notesReconciledSpent: number;
-  readonly signaturesScanned: number;
-  /** False if the signature budget was exhausted before reaching the floor. */
-  readonly complete: boolean;
+  /** Carriers seen whose declared commitment did not survive recomputation. */
+  readonly unverifiedCarriers: number;
+  readonly rpcCalls: number;
+  /**
+   * Commitments (lowercase hex) whose spent/unspent status this pass actually
+   * established on chain.
+   *
+   * Replaces the old `complete` flag. That flag reported whether a paginated
+   * sweep reached its slot floor, which v3 has no equivalent of - the registry
+   * is swept whole. What a caller genuinely needs is narrower: "was THIS note
+   * checked?", because a note with no resolved leaf index is skipped by
+   * `verifyUtxos` and its absence from the spent list means nothing.
+   * `resolvePendingCloakUnshield` depends on that distinction to avoid
+   * reporting a submitted spend as never-submitted.
+   */
+  readonly reconciledCommitments: readonly string[];
+}
+
+/**
+ * Accepts a delivered note only when the SDK could bind its declared
+ * commitment to the decrypted contents AND resolve it to one of our pool
+ * mints. Anything else is a carrier we cannot prove belongs to us, and
+ * counting it as balance would let a third party inflate what the UI shows.
+ */
+function isAcceptable(
+  note: DeliveredNote,
+  mintKeys: ReadonlySet<string>,
+): boolean {
+  return (
+    note.commitmentVerified &&
+    note.mint !== undefined &&
+    mintKeys.has(note.mint)
+  );
 }
 
 export async function scanForShieldedNotes(
@@ -132,216 +104,122 @@ export async function scanForShieldedNotes(
 ): Promise<ShieldedScanResult> {
   const {
     connection,
-    relayUrl,
     programId,
-    mint,
+    mints,
     keys,
     walletAddress,
     store,
-    backfillFloorSlot,
     onProgress,
   } = params;
-  const maxSignatures = params.maxSignatures ?? DEFAULT_MAX_SIGNATURES;
 
-  let state = await loadNoteStore(store, walletAddress, keys.masterSeed);
-  const mintKey = mint.toBase58();
-  const cursorSlot = getLastScannedSlot(state, mintKey);
-  const floorSlot = cursorSlot > 0 ? cursorSlot : backfillFloorSlot;
+  assertCloakSdkConstants();
 
-  // Fetched once, up front, and used both to filter this pass's trial-decrypt
-  // candidates (below) and to backfill/reconcile already-stored notes
-  // (bottom of this function). A candidate is only accepted as belonging to
-  // `mint` if its RECONSTRUCTED commitment actually appears in `mint`'s
-  // synced commitment set - see the note-acceptance comment below for why
-  // this check is load-bearing, not just an optimization.
-  const mintCommitmentEntries = await fetchCommitments(relayUrl, { mint });
-  const indexByCommitment = new Map(
-    mintCommitmentEntries.map((entry) => [
-      entry.commitment.toLowerCase(),
-      entry.index,
-    ]),
+  // v3 discovery is keyed on `nk`, deterministic from the UTXO spend key and
+  // never persisted - same property the rest of this feature relies on.
+  const nk = getNkFromUtxoPrivateKey(keys.utxoKeypair.privateKey);
+  const mintKeys = new Set(mints.map((mint) => mint.toBase58()));
+
+  onProgress?.('scanning-delivery-registry');
+  const { notes: delivered, rpcCalls } = await scanRecipientDeliveryNotes({
+    connection,
+    programId,
+    viewingKeyNk: nk,
+    // Without this the SDK cannot check the carrier's declared commitment, and
+    // every note would come back `commitmentVerified: false`.
+    ownerUtxoPublicKey: keys.utxoKeypair.publicKey,
+    mints: [...mints],
+    onStatus: onProgress,
+  });
+
+  const state = await loadNoteStore(store, walletAddress, keys.masterSeed);
+  const known = new Set(
+    state.notes.map((note) => note.commitment.toLowerCase()),
   );
 
-  const known = new Set(state.notes.map((note) => note.commitment));
+  let unverifiedCarriers = 0;
   const discovered: StoredCloakNote[] = [];
-  let scannedCount = 0;
-  let newestObservedSlot: number | null = null;
-  let reachedFloor = false;
-  let before: string | undefined;
-
-  while (scannedCount < maxSignatures) {
-    const pageLimit = Math.min(
-      DEFAULT_SIGNATURE_PAGE_SIZE,
-      maxSignatures - scannedCount,
+  for (const note of delivered) {
+    if (!isAcceptable(note, mintKeys)) {
+      unverifiedCarriers += 1;
+      continue;
+    }
+    const commitment = bigintToHex(
+      await commitmentOf(note, keys.utxoKeypair.publicKey),
     );
-    const page = await connection.getSignaturesForAddress(
-      programId,
-      { limit: pageLimit, before },
-      'confirmed',
-    );
-    if (page.length === 0) {
-      reachedFloor = true;
-      break;
-    }
-    if (newestObservedSlot === null) {
-      newestObservedSlot = page[0]?.slot ?? null;
-    }
-
-    const { candidates, reachedFloor: pageReachedFloor } =
-      partitionSignaturePage(
-        page.map((entry) => ({
-          signature: entry.signature,
-          slot: entry.slot,
-          err: entry.err,
-        })),
-        floorSlot,
-      );
-
-    for (const candidate of candidates) {
-      scannedCount += 1;
-      const tx = await connection.getTransaction(candidate.signature, {
-        commitment: 'confirmed',
-        maxSupportedTransactionVersion: 0,
-      });
-      if (!tx) continue;
-      for (const ix of tx.transaction.message.compiledInstructions) {
-        for (const wire of extractCandidateBlobsFromInstructionData(ix.data)) {
-          const decrypted = decryptCompactNoteFromWire(
-            wire,
-            keys.cloakKeyPair.view.vk_secret,
-          );
-          if (!decrypted) continue;
-
-          const candidateUtxo: Utxo = {
-            amount: decrypted.amount,
-            keypair: keys.utxoKeypair,
-            blinding: decrypted.blinding,
-            mintAddress: mint,
-          };
-          candidateUtxo.commitment = await computeUtxoCommitment(candidateUtxo);
-          const commitmentHex = bigintToHex(candidateUtxo.commitment);
-          if (known.has(commitmentHex)) continue;
-
-          // Decrypt-success alone does NOT prove this blob is a `mint`
-          // deposit: the compact-note wire format is recipient-keyed, not
-          // mint-tagged, so a blob encrypted for this winner's pvk from a
-          // DIFFERENT mint's deposit tx (e.g. a USDC deposit, when this call
-          // is scanning for SOL) decrypts successfully too - `decrypted`
-          // would just be that other deposit's real (amount, blinding).
-          // Recomputing the commitment against the wrong `mint` produces a
-          // value that is astronomically unlikely to be the real on-chain
-          // commitment for THIS mint's pool, so requiring it to actually
-          // appear in `mint`'s synced commitment set is what rejects the
-          // cross-mint false positive (a same-recipient, different-mint
-          // deposit landing in the same scanned signature window is exactly
-          // the scenario a multi-asset winner hits every time - this is not
-          // an edge case). A same-mint note not yet visible here (relay
-          // sync lag) is correctly excluded too and is expected to appear
-          // once synced; genuinely losing the note this way would require
-          // sync lag to outlast this call reaching the scan floor and
-          // advancing the cursor past it, no worse than the existing
-          // relay-lag assumption `resolveUtxoLeafIndex`/`withRelayCacheRetry`
-          // already make elsewhere in this feature for the same reason.
-          const resolvedIndex = indexByCommitment.get(commitmentHex);
-          if (resolvedIndex === undefined) continue;
-
-          known.add(commitmentHex);
-          discovered.push(
-            await utxoToStoredNote(
-              candidateUtxo,
-              'sponsor',
-              candidate.slot,
-              resolvedIndex,
-            ),
-          );
-        }
-      }
-    }
-    onProgress?.(scannedCount);
-
-    if (pageReachedFloor) {
-      reachedFloor = true;
-      break;
-    }
-    before = page[page.length - 1]?.signature;
-    if (!before) {
-      reachedFloor = true;
-      break;
-    }
+    if (known.has(commitment.toLowerCase())) continue;
+    known.add(commitment.toLowerCase());
+    discovered.push({
+      commitment,
+      amount: note.amount.toString(),
+      blinding: bigintToHex(note.blinding),
+      mintAddress: note.mint!,
+      // The registry does not carry a leaf index; `unshieldFromStore` resolves
+      // the authoritative one against a fresh relay tree at spend time.
+      leafIndex: null,
+      status: 'unspent',
+      source: 'sponsor',
+      firstSeenSlot: note.blockTime ?? 0,
+    });
   }
 
-  state = upsertNotes(state, discovered);
-
-  // ---- Leaf-index backfill + nullifier reconciliation for this mint --------
+  // ---- Nullifier reconciliation ------------------------------------------
   //
-  // Best-effort only: a note whose leaf index can't be resolved here (relay
-  // hasn't synced it yet) simply stays `leafIndex: null` and is skipped from
-  // this pass's nullifier check - `unshieldFromStore.ts` always re-resolves
-  // the authoritative index from a fresh relay tree at spend time, so this
-  // never blocks spending, only this pass's "already spent elsewhere?" check.
-  //
-  // Reuses `indexByCommitment` fetched up front (this pass's own newly
-  // -discovered notes already got their leaf index there - see the
-  // note-acceptance comment above); this only needs to backfill notes
-  // discovered on a PRIOR call that were still unsynced back then.
-  const unspentForMint = listUnspentNotes(state, mintKey);
-  let notesReconciledSpent = 0;
-  if (unspentForMint.length > 0) {
-    const resolvedByCommitment = new Map<string, StoredCloakNote>();
-    for (const note of unspentForMint) {
-      if (note.leafIndex !== null) continue;
-      const resolvedIndex = indexByCommitment.get(
-        note.commitment.toLowerCase(),
-      );
-      if (resolvedIndex !== undefined) {
-        resolvedByCommitment.set(note.commitment, {
-          ...note,
-          leafIndex: resolvedIndex,
-        });
-      }
-    }
-    if (resolvedByCommitment.size > 0) {
-      state = {
-        ...state,
-        notes: state.notes.map(
-          (note) => resolvedByCommitment.get(note.commitment) ?? note,
-        ),
-      };
-    }
-
-    const checkable = listUnspentNotes(state, mintKey).filter(
+  // A note may have been spent from another device or session, so tracked
+  // -unspent notes are checked against on-chain nullifier state. Notes with no
+  // resolved leaf index are skipped: `verifyUtxos` needs an index to compute a
+  // nullifier, and spending re-resolves it anyway.
+  onProgress?.('reconciling');
+  const withDiscovered = upsertNotes(state, discovered);
+  const spentCommitments: string[] = [];
+  const reconciledCommitments: string[] = [];
+  for (const mint of mints) {
+    const checkable = listUnspentNotes(withDiscovered, mint.toBase58()).filter(
       (note): note is StoredCloakNote & { leafIndex: number } =>
         note.leafIndex !== null,
     );
-    if (checkable.length > 0) {
-      const utxos = checkable.map((note) =>
-        storedNoteToUtxo(note, keys.utxoKeypair),
-      );
-      const { spent } = await verifyUtxos(utxos, connection, programId);
-      if (spent.length > 0) {
-        const spentCommitments = spent.map((utxo) => commitmentHexOf(utxo));
-        state = markSpent(state, spentCommitments);
-        notesReconciledSpent = spentCommitments.length;
-      }
-    }
+    if (checkable.length === 0) continue;
+    reconciledCommitments.push(
+      ...checkable.map((note) => note.commitment.toLowerCase()),
+    );
+    const { spent } = await verifyUtxos(
+      checkable.map((note) => storedNoteToUtxo(note, keys.utxoKeypair)),
+      connection,
+      programId,
+    );
+    spentCommitments.push(...spent.map((utxo) => commitmentHexOf(utxo)));
   }
 
-  if (reachedFloor) {
-    const newCursor = nextCursorSlot({
-      currentCursorSlot: cursorSlot,
-      backfillFloorSlot,
-      newestObservedSlot,
-      reachedFloor,
-    });
-    state = setLastScannedSlot(state, mintKey, newCursor);
-  }
-
-  await saveNoteStore(store, walletAddress, keys.masterSeed, state);
+  // Replay onto the freshest persisted state - a concurrent unshield may have
+  // marked notes spent while this scan was running. See `mutateNoteStore`.
+  await mutateNoteStore(store, walletAddress, keys.masterSeed, (latest) =>
+    markSpent(
+      { ...upsertNotes(latest, discovered), lastScanAtMs: Date.now() },
+      spentCommitments,
+    ),
+  );
 
   return {
     newNotesFound: discovered.length,
-    notesReconciledSpent,
-    signaturesScanned: scannedCount,
-    complete: reachedFloor,
+    notesReconciledSpent: spentCommitments.length,
+    unverifiedCarriers,
+    rpcCalls,
+    reconciledCommitments,
   };
+}
+
+/**
+ * Recomputes a delivered note's commitment. The SDK already verified this
+ * internally to set `commitmentVerified`, but it does not hand the value back,
+ * and the note store is keyed on it.
+ */
+async function commitmentOf(
+  note: DeliveredNote,
+  ownerPublicKey: bigint,
+): Promise<bigint> {
+  return computeUtxoCommitment({
+    amount: note.amount,
+    keypair: { privateKey: 0n, publicKey: ownerPublicKey },
+    blinding: note.blinding,
+    mintAddress: new PublicKey(note.mint!),
+  });
 }

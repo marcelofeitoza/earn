@@ -7,9 +7,9 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   CLOAK_SUPPORTED_MINTS,
   getCloakConfig,
-  SHIELDED_SCAN_BACKFILL_SLOTS,
+  isCloakPrivateBalanceEnabled,
+  SHIELDED_SCAN_THROTTLE_MS,
 } from './config';
-import { deriveCloakKeys } from './keys';
 import {
   createLocalStorageNoteStorageBackend,
   loadNoteStore,
@@ -18,26 +18,39 @@ import {
   computeAllShieldedBalances,
   type ShieldedMintBalance,
 } from './shieldedBalance';
-import { scanForShieldedNotes } from './shieldedScan';
 import { useCloakSigner } from './signerContext';
 
 /**
- * React glue for the winner-side shielded balance: incrementally scans every
- * Cloak-supported mint (`shieldedScan.ts`, bounded to
- * `SHIELDED_SCAN_BACKFILL_SLOTS` on a wallet's first-ever scan, resuming from
- * the persisted per-mint cursor on every later call) into a
- * `localStorage`-backed note store, then sums unspent notes per mint
- * (`shieldedBalance.ts`). Mirrors `useCloakWithdraw.ts`'s shape - an explicit
- * `refresh()` the caller invokes (e.g. on drawer open, or a manual refresh
- * click), not an auto-running effect, so this hook never itself decides when
- * a signature prompt / RPC burst is appropriate.
+ * React glue for the winner-side shielded balance.
+ *
+ * Cache-first by design, because a scan is expensive and a read is not.
+ * `refresh()` always publishes the locally-stored balance FIRST (decrypting
+ * the note store, zero RPC calls), and only then runs the incremental chain
+ * scan (`shieldedScan.ts`, a sweep of the v3 recipient-delivery registry) before
+ * re-reading the store.
+ *
+ * `refresh({ auto: true })` additionally honours `SHIELDED_SCAN_THROTTLE_MS`
+ * and skips the scan entirely if a recent one already ran, so re-opening the
+ * drawer does not re-trigger a multi-thousand-RPC-call scan; the manual
+ * Refresh button calls it without `auto` and always scans.
+ *
+ * ⚠️ Like `useCloakWithdraw`, the SDK-coupled modules (`keys.ts`,
+ * `shieldedScan.ts`) are reached only through a dynamic `import()` inside the
+ * callbacks - see that hook's module comment.
  */
 
 export interface UseShieldedBalanceResult {
   readonly balances: readonly ShieldedMintBalance[];
   readonly isScanning: boolean;
   readonly error: Error | null;
-  refresh: () => Promise<void>;
+  /**
+   * True when the last scan hit its signature budget before reaching the
+   * scan floor, i.e. the balances shown may be incomplete. Surfaced so the
+   * UI never renders a truncated scan as a confident "no private balance".
+   */
+  readonly isPartial: boolean;
+  readonly hasScanned: boolean;
+  refresh: (options?: { auto?: boolean }) => Promise<void>;
 }
 
 export function useShieldedBalance(
@@ -48,51 +61,79 @@ export function useShieldedBalance(
   const [balances, setBalances] = useState<readonly ShieldedMintBalance[]>([]);
   const [isScanning, setIsScanning] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  const [isPartial, setIsPartial] = useState(false);
+  const [hasScanned, setHasScanned] = useState(false);
   const inFlightRef = useRef(false);
 
-  const refresh = useCallback(async () => {
-    if (!signer || inFlightRef.current) return;
-    inFlightRef.current = true;
-    setIsScanning(true);
-    setError(null);
-    try {
-      const config = getCloakConfig();
-      const programId = new PublicKey(config.programId);
-      const walletAddress = signer.publicKey.toBase58();
-      const keys = await deriveCloakKeys(signer.signMessage);
+  const refresh = useCallback(
+    async (options?: { auto?: boolean }) => {
+      if (!signer || !isCloakPrivateBalanceEnabled() || inFlightRef.current) {
+        return;
+      }
+      inFlightRef.current = true;
+      setIsScanning(true);
+      setError(null);
+      try {
+        const config = getCloakConfig();
+        const programId = new PublicKey(config.programId);
+        const walletAddress = signer.publicKey.toBase58();
 
-      const currentSlot = await connection.getSlot('confirmed');
-      const backfillFloorSlot = Math.max(
-        0,
-        currentSlot - SHIELDED_SCAN_BACKFILL_SLOTS,
-      );
+        const { deriveCloakKeys } = await import('./keys');
+        const keys = await deriveCloakKeys(signer.signMessage);
 
-      for (const mint of CLOAK_SUPPORTED_MINTS) {
-        await scanForShieldedNotes({
+        // Cached balances first: the user sees their real balance immediately,
+        // and the scan below only ever adds to it.
+        const cached = await loadNoteStore(
+          store,
+          walletAddress,
+          keys.masterSeed,
+        );
+        setBalances(computeAllShieldedBalances(cached));
+
+        const lastScanAtMs = cached.lastScanAtMs ?? 0;
+        const throttled =
+          options?.auto === true &&
+          Date.now() - lastScanAtMs < SHIELDED_SCAN_THROTTLE_MS;
+        if (throttled) {
+          setHasScanned(true);
+          return;
+        }
+
+        const { scanForShieldedNotes } = await import('./shieldedScan');
+        const result = await scanForShieldedNotes({
           connection,
-          relayUrl: config.relayUrl,
           programId,
-          mint,
+          mints: CLOAK_SUPPORTED_MINTS,
           keys,
           walletAddress,
           store,
-          backfillFloorSlot,
         });
+        // A carrier whose declared commitment could not be bound to its
+        // decrypted contents is not counted as balance (it could be anyone's
+        // claim), but it does mean the shown balance may be short - so it is
+        // surfaced the same way a truncated sweep used to be.
+        setIsPartial(result.unverifiedCarriers > 0);
+
+        const state = await loadNoteStore(
+          store,
+          walletAddress,
+          keys.masterSeed,
+        );
+        setBalances(computeAllShieldedBalances(state));
+        setHasScanned(true);
+        posthog.capture('private balance scan_wallet drawer');
+      } catch (caught) {
+        const scanError =
+          caught instanceof Error ? caught : new Error(String(caught));
+        setError(scanError);
+        posthog.capture('private balance scan failed_wallet drawer');
+      } finally {
+        inFlightRef.current = false;
+        setIsScanning(false);
       }
+    },
+    [signer, connection, store],
+  );
 
-      const state = await loadNoteStore(store, walletAddress, keys.masterSeed);
-      setBalances(computeAllShieldedBalances(state));
-      posthog.capture('private balance scan_wallet drawer');
-    } catch (caught) {
-      const scanError =
-        caught instanceof Error ? caught : new Error(String(caught));
-      setError(scanError);
-      posthog.capture('private balance scan failed_wallet drawer');
-    } finally {
-      inFlightRef.current = false;
-      setIsScanning(false);
-    }
-  }, [signer, connection, store]);
-
-  return { balances, isScanning, error, refresh };
+  return { balances, isScanning, error, isPartial, hasScanned, refresh };
 }

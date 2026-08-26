@@ -1,12 +1,3 @@
-import {
-  bigintToHex,
-  computeUtxoCommitment,
-  hexToBigint,
-  type Utxo,
-  type UtxoKeypair,
-} from '@cloak.dev/sdk';
-import { PublicKey } from '@solana/web3.js';
-
 import { decryptPendingRecord, encryptPendingRecord } from './pendingCrypto';
 
 /**
@@ -15,6 +6,13 @@ import { decryptPendingRecord, encryptPendingRecord } from './pendingCrypto';
  * `window`/React) - a Node driver and the browser app both inject their own
  * `NoteStorageBackend` (file/memory vs `localStorage`), same pattern as
  * `privateWithdraw.ts`'s `PendingStore`.
+ *
+ * ⚠️ Like `config.ts`, this module MUST NOT import `@cloak.dev/sdk`: it is
+ * reachable from `shieldedBalance.ts` -> `useShieldedBalance` -> the always
+ * -mounted `WalletDrawer`, so an SDK import here would defeat the lazy
+ * loading that keeps the proving stack out of every page's bundle. The
+ * SDK-coupled half (converting between a stored note and a spendable `Utxo`)
+ * lives in `noteCodec.ts`, which only the SDK-loading paths import.
  *
  * Encryption reuses `pendingCrypto.ts`'s AES-256-GCM/HKDF-from-seed scheme
  * as-is (same `encryptPendingRecord`/`decryptPendingRecord` calls, same
@@ -69,6 +67,12 @@ export interface NoteStoreState {
   readonly notes: readonly StoredCloakNote[];
   /** Last fully-scanned slot per mint (base58 key). 0 = never scanned. */
   readonly cursorByMint: Readonly<Record<string, number>>;
+  /**
+   * `Date.now()` of the last completed scan pass, used by
+   * `useShieldedBalance` to throttle automatic (drawer-open) rescans.
+   * Absent on stores written before this field existed.
+   */
+  readonly lastScanAtMs?: number;
 }
 
 function storeKey(walletAddress: string): string {
@@ -104,6 +108,31 @@ export async function saveNoteStore(
   await backend.set(storeKey(walletAddress), encrypted);
 }
 
+/**
+ * Read-modify-write against the freshest persisted state.
+ *
+ * `scanForShieldedNotes` and `unshieldFromStore` both hold a `NoteStoreState`
+ * across seconds-to-minutes of network work and then save it. Saving the
+ * stale in-memory copy would silently drop whatever the other one persisted
+ * in the meantime (a scan finishing mid-unshield would resurrect notes the
+ * unshield just marked spent, and vice versa). Re-reading immediately before
+ * the write and replaying the caller's change onto it shrinks that window to
+ * one storage round-trip. `localStorage` is synchronous and single-threaded
+ * per tab, so within a tab this closes the race entirely; across tabs it
+ * narrows it to microseconds.
+ */
+export async function mutateNoteStore(
+  backend: NoteStorageBackend,
+  walletAddress: string,
+  masterSeed: Uint8Array,
+  apply: (latest: NoteStoreState) => NoteStoreState,
+): Promise<NoteStoreState> {
+  const latest = await loadNoteStore(backend, walletAddress, masterSeed);
+  const next = apply(latest);
+  await saveNoteStore(backend, walletAddress, masterSeed, next);
+  return next;
+}
+
 /** Adds notes not already present (by commitment). Pure - does not persist. */
 export function upsertNotes(
   state: NoteStoreState,
@@ -137,6 +166,23 @@ export function markSpent(
   return changed ? { ...state, notes } : state;
 }
 
+/** Fills in previously-unresolved leaf indices. Pure - does not persist. */
+export function setLeafIndices(
+  state: NoteStoreState,
+  indexByCommitment: ReadonlyMap<string, number>,
+): NoteStoreState {
+  if (indexByCommitment.size === 0) return state;
+  let changed = false;
+  const notes = state.notes.map((note) => {
+    if (note.leafIndex !== null) return note;
+    const resolved = indexByCommitment.get(note.commitment.toLowerCase());
+    if (resolved === undefined) return note;
+    changed = true;
+    return { ...note, leafIndex: resolved };
+  });
+  return changed ? { ...state, notes } : state;
+}
+
 export function getLastScannedSlot(
   state: NoteStoreState,
   mintBase58: string,
@@ -166,84 +212,8 @@ export function listUnspentNotes(
 }
 
 /**
- * Reconstructs a spendable SDK `Utxo` from a stored record and the caller's
- * (re-derived, never persisted) `utxoKeypair`. Synchronous - the commitment
- * is already known, so no Poseidon recomputation is needed here.
- */
-export function storedNoteToUtxo(
-  note: StoredCloakNote,
-  keypair: UtxoKeypair,
-): Utxo {
-  return {
-    amount: BigInt(note.amount),
-    keypair,
-    blinding: hexToBigint(note.blinding),
-    mintAddress: new PublicKey(note.mintAddress),
-    index: note.leafIndex ?? undefined,
-    commitment: hexToBigint(note.commitment),
-  };
-}
-
-/**
- * Converts a spendable `Utxo` (freshly discovered, or a spend's change
- * output) into the store's persisted shape. Reuses `utxo.commitment` when
- * already set (avoids a redundant Poseidon call); computes it otherwise.
- */
-export async function utxoToStoredNote(
-  utxo: Utxo,
-  source: StoredNoteSource,
-  firstSeenSlot: number,
-  leafIndex: number | null,
-): Promise<StoredCloakNote> {
-  const commitment = utxo.commitment ?? (await computeUtxoCommitment(utxo));
-  return {
-    commitment: bigintToHex(commitment),
-    amount: utxo.amount.toString(),
-    blinding: bigintToHex(utxo.blinding),
-    mintAddress: utxo.mintAddress.toBase58(),
-    leafIndex,
-    status: 'unspent',
-    source,
-    firstSeenSlot,
-  };
-}
-
-/**
- * Reads a `Utxo`'s commitment as the same hex shape stored in
- * `StoredCloakNote.commitment`. Throws if the commitment hasn't been
- * computed yet - callers spending a note must resolve it first (e.g. via
- * `privateWithdraw.ts`'s `resolveUtxoLeafIndex`), so a missing commitment
- * here indicates an integration bug, not a legitimate empty state.
- */
-export function commitmentHexOf(utxo: Utxo): string {
-  if (utxo.commitment === undefined) {
-    throw new Error(
-      'UTXO is missing a commitment - expected it to be resolved (e.g. via computeUtxoCommitment/resolveUtxoLeafIndex) before this call.',
-    );
-  }
-  return bigintToHex(utxo.commitment);
-}
-
-/**
- * In-memory `NoteStorageBackend`, for a Node driver or a test/unit-check
- * script - no persistence beyond the process lifetime.
- */
-export function createMemoryNoteStorageBackend(): NoteStorageBackend {
-  const memory = new Map<string, string>();
-  return {
-    get: (key) => memory.get(key) ?? null,
-    set: (key, value) => {
-      memory.set(key, value);
-    },
-    remove: (key) => {
-      memory.delete(key);
-    },
-  };
-}
-
-/**
  * `localStorage`-backed `NoteStorageBackend` for the browser app - parity
- * with `privateWithdraw.ts`'s `PendingStore` localStorage helper. SSR-safe
+ * with `pendingFlags.ts`'s `PendingStore` localStorage helper. SSR-safe
  * (no-op reads/writes when `window` is unavailable, matching that same
  * helper's guard).
  */

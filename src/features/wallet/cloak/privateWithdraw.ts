@@ -1,14 +1,11 @@
 import {
   buildMerkleTreeFromRelay,
-  bytesToHex,
   computeUtxoCommitment,
   createUtxo,
   createZeroUtxo,
   deserializeUtxo,
   fullWithdraw,
-  hexToBytes,
   type MerkleTree,
-  MIN_DEPOSIT_LAMPORTS,
   serializeUtxo,
   setCircuitsPath,
   transact,
@@ -20,15 +17,26 @@ import {
 import { type Connection, PublicKey } from '@solana/web3.js';
 
 import {
+  estimateCloakFee,
   GAS_HEADROOM_LAMPORTS,
-  WSOL_MINT,
   getCloakConfig,
+  isCloakAmountAboveFee,
   isCloakSupportedMint,
+  minDepositFor,
   shouldUseChainRootForProof,
+  WSOL_MINT,
 } from './config';
+import { bytesToHex, hexToBytes } from './hex';
 import { deriveCloakKeys } from './keys';
 import { decryptPendingRecord, encryptPendingRecord } from './pendingCrypto';
+import {
+  hasPendingCloakWithdraw,
+  type PendingStore,
+  pendingWithdrawStoreKey,
+} from './pendingFlags';
 import { type CloakSigner } from './privySigner';
+import { isRelayCacheLagError } from './relayErrors';
+import { assertCloakSdkConstants } from './sdkConstants';
 
 /**
  * Framework-free orchestrator: shield from the connected wallet into Cloak's
@@ -72,15 +80,17 @@ if (circuitsUrl) {
  * which specific polyfill instance created it. No-op if a complete
  * implementation is already present (real Node, or a future Next.js fix).
  *
- * Deliberately NOT called at module load: this module is statically
- * imported from `WalletDrawer.tsx` (every page, every visitor, Cloak
- * enabled or not - see `useCloakWithdraw()` in the resume-banner check), so
- * a top-level call would mutate the global `Uint8Array.prototype` for the
- * entire app on every page load regardless of the feature flag or whether
- * the user ever touches Cloak. Instead it's invoked lazily, once, right
- * before the one call path that actually needs it (`runPrivateWithdraw`'s
- * `transact()`/shield step below) - i.e. only when a user has actually
- * opted in and started a real private withdraw.
+ * Deliberately NOT called at module load. This module is now only reached
+ * through a dynamic `import()` from `useCloakWithdraw`, so merely loading it
+ * already implies an opted-in user - but a top-level call would still mutate
+ * the global `Uint8Array.prototype` for the whole app the moment the chunk
+ * lands. Invoking it lazily, once per entry point that actually transacts,
+ * keeps the global patch scoped to a private withdraw in flight.
+ *
+ * Both entry points need it. The withdraw leg reads `readBigUInt64LE` the same
+ * way the shield leg reads `readBigInt64LE`, so `resumePrivateWithdraw` — which
+ * skips the shield step entirely — crashes without it (in-browser, 2026-08-25:
+ * "bytes.readBigUInt64LE is not a function" after a resume, three stages in).
  */
 function patchBigIntBufferMethods(): void {
   const proto = Uint8Array.prototype as unknown as Record<string, unknown>;
@@ -120,17 +130,6 @@ function patchBigIntBufferMethods(): void {
 
 // ---- Pending-record persistence (D2 crash safety) --------------------------
 
-/**
- * Storage seam so the React layer can inject a `localStorage`-backed
- * implementation while a Node driver injects a file- or memory-backed one.
- * Methods may be sync or async (both `localStorage` and file/DB backends fit).
- */
-export interface PendingStore {
-  get(key: string): string | null | Promise<string | null>;
-  set(key: string, value: string): void | Promise<void>;
-  remove(key: string): void | Promise<void>;
-}
-
 interface CloakPendingWithdraw {
   readonly stage: 'shielded';
   readonly walletAddress: string;
@@ -151,7 +150,7 @@ interface CloakPendingWithdraw {
    * wallet at all.
    *
    * ⚠️ SECURITY (D2, UPGRADED - encrypted at rest, not plaintext): the value
-   * actually written to `store` under `pendingStoreKey()` is
+   * actually written to `store` under `pendingWithdrawStoreKey()` is
    * `pendingCrypto.ts`'s AES-256-GCM ciphertext of this whole record's JSON,
    * never this field's raw hex - see `savePendingCloakWithdraw` /
    * `getPendingCloakWithdraw` below. That ciphertext protects against an
@@ -165,25 +164,6 @@ interface CloakPendingWithdraw {
    * is always the plaintext hex described above.
    */
   readonly outputUtxo: string;
-}
-
-function pendingStoreKey(walletAddress: string): string {
-  return `cloak:pending:${walletAddress}`;
-}
-
-/**
- * Cheap existence check that does NOT decrypt the record, so it needs no
- * `masterSeed` (no wallet signature). Use this wherever only a boolean is
- * needed - the resume-banner condition, and the guard below against a
- * second `runPrivateWithdraw` starting while one is already pending -
- * so merely checking for a pending record never itself prompts a signature.
- */
-export async function hasPendingCloakWithdraw(
-  store: PendingStore,
-  walletAddress: string,
-): Promise<boolean> {
-  const raw = await store.get(pendingStoreKey(walletAddress));
-  return raw !== null;
 }
 
 /**
@@ -201,7 +181,7 @@ async function getPendingCloakWithdraw(
   walletAddress: string,
   masterSeed: Uint8Array,
 ): Promise<CloakPendingWithdraw | null> {
-  const raw = await store.get(pendingStoreKey(walletAddress));
+  const raw = await store.get(pendingWithdrawStoreKey(walletAddress));
   if (!raw) return null;
   const plaintext = await decryptPendingRecord(masterSeed, raw);
   return JSON.parse(plaintext) as CloakPendingWithdraw;
@@ -216,14 +196,14 @@ async function savePendingCloakWithdraw(
     masterSeed,
     JSON.stringify(record),
   );
-  await store.set(pendingStoreKey(record.walletAddress), encrypted);
+  await store.set(pendingWithdrawStoreKey(record.walletAddress), encrypted);
 }
 
 async function clearPendingCloakWithdraw(
   store: PendingStore,
   walletAddress: string,
 ): Promise<void> {
-  await store.remove(pendingStoreKey(walletAddress));
+  await store.remove(pendingWithdrawStoreKey(walletAddress));
 }
 
 // ---- Progress reporting -----------------------------------------------------
@@ -246,6 +226,7 @@ type CloakPreflightReason =
   | 'unsupported-mint'
   | 'below-minimum-deposit'
   | 'insufficient-gas'
+  | 'amount-below-fee'
   | 'pending-withdraw-exists';
 
 class CloakPreflightError extends Error {
@@ -274,10 +255,28 @@ async function preflight(params: {
   }
 
   const isNativeSol = mint.equals(WSOL_MINT);
-  if (isNativeSol && amountRaw < BigInt(MIN_DEPOSIT_LAMPORTS)) {
+  // Every pool kind has an on-chain minimum, not just the native one: v3 sets
+  // MIN_DEPOSIT_LAMPORTS for SOL and MIN_DEPOSIT_SPL_BASE_UNITS for the
+  // 6-decimal SPL stables. Checking only the SOL floor let a sub-minimum USDC
+  // shield through to fail at the program after a full proving round-trip.
+  const minimumDeposit = minDepositFor(mint);
+  if (amountRaw < minimumDeposit) {
     throw new CloakPreflightError(
       'below-minimum-deposit',
-      `Native SOL shields must be at least ${MIN_DEPOSIT_LAMPORTS} lamports (SDK minimum).`,
+      `Shields of ${mint.toBase58()} must be at least ${minimumDeposit} base units (protocol minimum).`,
+    );
+  }
+
+  // The protocol fee comes out of the amount released from the pool, so an
+  // amount at or below the fee leaves the recipient nothing and is rejected
+  // on chain. For native SOL the fixed component alone is 0.005 SOL against a
+  // 0.01 SOL minimum deposit, so this is reachable with realistic inputs, not
+  // a defensive-only branch. Mirrors the SDK's `isWithdrawAmountSufficient`
+  // but using our per-mint fee model (`config.ts`).
+  if (!isCloakAmountAboveFee(amountRaw, mint)) {
+    throw new CloakPreflightError(
+      'amount-below-fee',
+      `The Cloak fee (${estimateCloakFee(amountRaw, mint)}) is at least as large as the amount being withdrawn (${amountRaw}) - the recipient would receive nothing. Withdraw a larger amount.`,
     );
   }
 
@@ -307,6 +306,29 @@ async function preflight(params: {
  * `partialWithdraw`/`fullWithdraw` on a purely-scanned note never need a
  * depositor signature (no deposit leg, no wallet involved at all).
  */
+/**
+ * Options for every `@cloak.dev/sdk` call this module makes.
+ *
+ * Nothing here needs a raw private key. v3 authenticates private relay intake,
+ * and the SDK used to sign that request only from a `Keypair`
+ * (`nacl.sign.detached(message, secretKey)`), which no real wallet can provide
+ * — an extension will not surrender a secret key, and Privy's embedded wallet
+ * is built so that neither the app nor Privy can obtain one. That made a
+ * private withdrawal impossible from a browser: the shield leg would land and
+ * the withdraw leg would come back 401.
+ *
+ * The relay never required a raw key, though — it verifies a plain Ed25519
+ * signature over a canonical message (`relay/src/api/request_auth.rs`), which
+ * is exactly what a wallet's `signMessage` returns. The SDK now accepts that
+ * callback (`signRelayRequestWithSigner`), so `signMessage` below satisfies
+ * both request auth and viewing-key registration, and a Privy signer completes
+ * the whole flow. Verified end to end with a signer exposing no key at all:
+ * 60 USDC in, recipient received 59.37.
+ *
+ * ⚠️ This requires an SDK carrying that change. Against an older build the
+ * withdraw leg fails with *"Authenticated sender is required for private relay
+ * intake"*.
+ */
 export function buildTransactOptions(params: {
   connection: Connection;
   programId: PublicKey;
@@ -321,7 +343,10 @@ export function buildTransactOptions(params: {
     signTransaction: signer?.signTransaction,
     depositorPublicKey: signer?.publicKey,
     walletPublicKey: signer?.publicKey,
-    enforceViewingKeyRegistration: false,
+    // Lets the SDK register the sender's viewing key before intake, which the
+    // relay requires. It signs the challenge with this callback when present,
+    // so a Privy embedded wallet satisfies it without a raw secret key.
+    signMessage: signer?.signMessage,
     useChainRootForProof: shouldUseChainRootForProof(relayUrl),
   };
 }
@@ -331,12 +356,14 @@ export function buildTransactOptions(params: {
 /**
  * The relay's `/commitments` cache is filled by a background sync job, not
  * synchronously on every `/transact` - a commitment can legitimately be
- * on-chain before the cache has absorbed it (`buildMerkleTreeFromRelay`
- * surfaces this as an HTTP 503 "non-canonical"/"missing_prefix" error, not a
- * silent stale read). That's expected eventual-consistency lag, so give the
- * background job a bounded window to catch up before treating it as a real
- * failure. 6 attempts x 5s = 30s total, matching the "retry shortly" wording
- * this module already uses for the note-not-found case below.
+ * on-chain before the cache has absorbed it. That's expected
+ * eventual-consistency lag, so give the background job a bounded window to
+ * catch up before treating it as a real failure. 6 attempts x 5s = 30s total,
+ * matching the "retry shortly" wording this module already uses for the
+ * note-not-found case below.
+ *
+ * Only `isRelayCacheLagError` failures are retried - see that function for
+ * why retrying everything was wrong.
  */
 export async function withRelayCacheRetry<T>(fn: () => Promise<T>): Promise<T> {
   const maxAttempts = 6;
@@ -346,6 +373,7 @@ export async function withRelayCacheRetry<T>(fn: () => Promise<T>): Promise<T> {
     try {
       return await fn();
     } catch (error) {
+      if (!isRelayCacheLagError(error)) throw error;
       lastError = error;
       if (attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -398,6 +426,17 @@ export interface RunPrivateWithdrawParams {
 export interface CloakWithdrawResult {
   readonly shieldSig: string;
   readonly withdrawSig: string;
+  /**
+   * What was withdrawn, and to whom.
+   *
+   * Carried on the result because a resume has no form state to read it back
+   * from — the details live only in the pending record — and the success screen
+   * needs them either way. Base units, so the caller formats with the token's
+   * own decimals rather than trusting a string built here.
+   */
+  readonly mint: string;
+  readonly amountRaw: string;
+  readonly recipient: string;
 }
 
 export async function runPrivateWithdraw(
@@ -405,6 +444,7 @@ export async function runPrivateWithdraw(
 ): Promise<CloakWithdrawResult> {
   const { signer, connection, mint, amountRaw, recipient, store, onProgress } =
     params;
+  assertCloakSdkConstants();
   const config = getCloakConfig();
   const programId = new PublicKey(config.programId);
 
@@ -477,9 +517,34 @@ export async function runPrivateWithdraw(
   });
 
   onProgress?.('withdrawing');
+  // Do NOT hand `shieldResult.merkleTree` straight to `fullWithdraw`.
+  //
+  // That tree is built from whatever the relay's commitment cache held when
+  // the shield ran, plus the shield's own outputs inserted locally. The relay
+  // fills that cache from a background job (every ~5s), so a withdraw fired
+  // immediately after a shield — which is exactly what this one-shot flow
+  // does — routinely runs while the cache is still behind the chain. The SDK
+  // then compares `relayLeaves[utxo.index]` against the note's commitment and
+  // aborts with "note index is stale". Reproduced against a local relay: the
+  // same code passes or fails purely on where the sync job happens to be.
+  //
+  // Rebuilding from the relay and re-resolving the leaf index is what the
+  // resume path below already does, for the same reason. The retry wraps BOTH
+  // steps because either can surface the lag — an empty/short tree from the
+  // build, or a commitment the tree does not contain yet from the resolve.
+  const withdrawMerkleTree = await withRelayCacheRetry(async () => {
+    const tree = await buildMerkleTreeFromRelay(config.relayUrl, {
+      mint,
+      sync: true,
+      repair: true,
+    });
+    await resolveUtxoLeafIndex(shieldedUtxo, tree, mint.toBase58());
+    return tree;
+  });
+
   const withdrawResult = await fullWithdraw([shieldedUtxo], recipient, {
     ...transactOptions,
-    cachedMerkleTree: shieldResult.merkleTree,
+    cachedMerkleTree: withdrawMerkleTree,
     onProgress: (status) => onProgress?.('withdrawing', status),
   });
 
@@ -489,6 +554,9 @@ export async function runPrivateWithdraw(
   return {
     shieldSig: shieldResult.signature,
     withdrawSig: withdrawResult.signature,
+    mint: mint.toBase58(),
+    amountRaw: amountRaw.toString(),
+    recipient: recipient.toBase58(),
   };
 }
 
@@ -512,8 +580,10 @@ export async function resumePrivateWithdraw(
   const exists = await hasPendingCloakWithdraw(store, walletAddress);
   if (!exists) return null;
 
+  assertCloakSdkConstants();
   const config = getCloakConfig();
   const programId = new PublicKey(config.programId);
+  patchBigIntBufferMethods();
 
   onProgress?.('deriving-keys');
   const { utxoKeypair, masterSeed } = await deriveCloakKeys(signer.signMessage);
@@ -586,19 +656,20 @@ export async function resumePrivateWithdraw(
   // is real, expected eventual-consistency lag (observed here needing
   // several retries on a heavily-churned local relay), not a signal the
   // note is lost, so it's worth a bounded retry before giving up.
+  //
+  // Build and resolve under ONE retry: a tree that is merely short and a tree
+  // that simply lacks this commitment are the same lag, and retrying only the
+  // build would leave the resolve to fail on the first short read.
   const mint = new PublicKey(pending.mint);
-  const cachedMerkleTree = await withRelayCacheRetry(() =>
-    buildMerkleTreeFromRelay(config.relayUrl, {
+  const cachedMerkleTree = await withRelayCacheRetry(async () => {
+    const tree = await buildMerkleTreeFromRelay(config.relayUrl, {
       mint,
       sync: true,
       repair: true,
-    }),
-  );
-
-  // Resolve this note's leaf index against the relay tree we just built,
-  // *before* calling fullWithdraw, so `relayLeaves[utxo.index]` matches on
-  // the first attempt and the SDK's own self-heal (see above) never fires.
-  await resolveUtxoLeafIndex(shieldedUtxo, cachedMerkleTree, pending.mint);
+    });
+    await resolveUtxoLeafIndex(shieldedUtxo, tree, pending.mint);
+    return tree;
+  });
 
   let withdrawResult: TransactResult;
   try {
@@ -637,5 +708,8 @@ export async function resumePrivateWithdraw(
   return {
     shieldSig: pending.shieldSig,
     withdrawSig: withdrawResult.signature,
+    mint: pending.mint,
+    amountRaw: pending.amountRaw,
+    recipient: pending.recipient,
   };
 }

@@ -1,7 +1,10 @@
 import {
+  bytesToHex,
   type CloakKeyPair,
   deriveUtxoKeypairFromSpendKey,
+  deriveViewingKeyFromNk,
   generateCloakKeys,
+  getNkFromUtxoPrivateKey,
   SIGN_IN_MESSAGE,
   type UtxoKeypair,
 } from '@cloak.dev/sdk';
@@ -56,15 +59,43 @@ export async function deriveCloakKeys(
  * Mirrors `shielded-payout-spike/spike.ts`'s `deriveWinnerPublicIdentityAsync`,
  * but sync and reusing `CloakKeys` already derived by `deriveCloakKeys`
  * instead of re-deriving from raw seed bytes.
+ *
+ * ⚠️ TODO(cloak-ingress): unused today. This is the winner half of the
+ * missing sponsor ingress - the value a winner would publish so a payout job
+ * could call `sponsorShield.ts`'s `sponsorShieldToWinner` against it. Kept
+ * (rather than deleted as an unused export) because it is half of a designed,
+ * tested pair; see `sponsorShield.ts`'s TODO and `CLOAK_MERGE_CHECKLIST.md`
+ * § "Blocked on a separate change".
  */
 export interface CloakReceivingAddress {
-  readonly pvk_hex: string;
+  /**
+   * The recipient's 32-byte X25519 PUBLIC viewing key, hex.
+   *
+   * ⚠️ CHANGED FOR v3 (ceremony-2026-08-07). This used to be
+   * `cloakKeyPair.view.pvk_hex`. v3 discovery is keyed on `nk` - the incoming
+   * viewing base - so a delivery envelope must be sealed to
+   * `deriveViewingKeyFromNk(nk).publicKey` instead. Sealing to the old key
+   * produces a carrier the recipient's own scan cannot open.
+   */
+  readonly viewing_pubkey_hex: string;
+  /** Poseidon field element the sponsor's output UTXO commitment binds to. */
   readonly utxo_pubkey: string;
 }
 
+/**
+ * A Cloak identity's shareable "receiving address" - public-only, no spend
+ * authority. Sharing this pair lets someone else deliver a shielded note to
+ * this identity without ever seeing `masterSeed` / `sk_spend` /
+ * `utxoKeypair.privateKey`.
+ *
+ * ⚠️ TODO(cloak-ingress): unused today. This is the winner half of the missing
+ * sponsor ingress - see `sponsorShield.ts` and `CLOAK_MERGE_CHECKLIST.md`
+ * § "Blocked on a separate change".
+ */
 export function winnerReceivingAddress(keys: CloakKeys): CloakReceivingAddress {
+  const nk = getNkFromUtxoPrivateKey(keys.utxoKeypair.privateKey);
   return {
-    pvk_hex: keys.cloakKeyPair.view.pvk_hex,
+    viewing_pubkey_hex: bytesToHex(deriveViewingKeyFromNk(nk).publicKey),
     utxo_pubkey: keys.utxoKeypair.publicKey.toString(),
   };
 }

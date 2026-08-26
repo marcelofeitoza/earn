@@ -27,6 +27,8 @@ export function ShieldedBalance({
   balances,
   isScanning,
   error,
+  isPartial,
+  hasScanned,
   refresh,
   setView,
 }: ShieldedBalanceProps) {
@@ -67,12 +69,25 @@ export function ShieldedBalance({
         <div className="flex flex-col items-center gap-1 px-6 py-8 sm:px-8">
           <BiSolidCoinStack className="h-8 w-8 text-slate-400" />
           <p className="mt-3 text-center text-sm font-medium text-slate-400">
-            No private balance yet
+            {isPartial ? 'Scan incomplete' : 'No private balance yet'}
           </p>
           <p className="px-4 text-center text-xs text-slate-400">
-            Payments sent to your private Cloak address will show up here.
+            {isPartial
+              ? "We couldn't finish checking your history in one pass. Refresh to keep looking - don't treat this as an empty balance yet."
+              : hasScanned
+                ? 'Payments sent to your private Cloak address will show up here.'
+                : 'Refresh to check for payments sent to your private Cloak address.'}
           </p>
         </div>
+      )}
+
+      {/* A truncated scan can also hide notes when some were found, so the
+          warning is not limited to the empty state above. */}
+      {!error && !isScanning && isPartial && spendable.length > 0 && (
+        <p className="px-6 pt-3 text-xs text-amber-600 sm:px-8">
+          This scan didn&apos;t reach the end of your history - there may be
+          more private balance than shown. Refresh to continue.
+        </p>
       )}
 
       {spendable.length > 0 && (

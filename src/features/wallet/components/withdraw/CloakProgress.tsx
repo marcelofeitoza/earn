@@ -1,10 +1,11 @@
 import { type Connection, type PublicKey } from '@solana/web3.js';
-import { CheckIcon, Loader2, RotateCw } from 'lucide-react';
+import { CheckIcon, Loader2, RotateCw, XIcon } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { cn } from '@/utils/cn';
 
+import type { CloakWithdrawResult } from '../../cloak/privateWithdraw';
 import { useCloakWithdraw } from '../../cloak/useCloakWithdraw';
 
 /**
@@ -24,7 +25,7 @@ interface CloakProgressProps {
   connection: Connection;
   mode: 'start' | 'resume';
   startParams?: CloakStartParams;
-  onDone: (result: { shieldSig: string; withdrawSig: string }) => void;
+  onDone: (result: CloakWithdrawResult) => void;
 }
 
 const STAGES = [
@@ -66,7 +67,7 @@ export function CloakProgress({
 
   useEffect(() => {
     if (state.status === 'success') {
-      onDone({ shieldSig: state.shieldSig, withdrawSig: state.withdrawSig });
+      onDone(state);
     }
     if (state.status === 'error') {
       void checkPending();
@@ -74,7 +75,19 @@ export function CloakProgress({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
 
-  const currentStageIndex = stageIndexFor(state.status);
+  // `stageIndexFor` returns -1 for 'idle'/'error', which would blank out the
+  // whole checklist the moment something fails - losing the one piece of
+  // context that tells the user how far the withdrawal actually got (and, on
+  // the shield leg specifically, whether funds have already moved). Remember
+  // the furthest stage reached so a failure freezes the list there instead.
+  const furthestStageRef = useRef(-1);
+  const stageIndex = stageIndexFor(state.status);
+  if (stageIndex > furthestStageRef.current) {
+    furthestStageRef.current = stageIndex;
+  }
+  const currentStageIndex =
+    stageIndex === -1 ? furthestStageRef.current : stageIndex;
+  const failedStageIndex = state.status === 'error' ? currentStageIndex : -1;
 
   const handleRetry = () => {
     reset();
@@ -91,21 +104,28 @@ export function CloakProgress({
       <div className="space-y-3">
         {STAGES.map((stage, index) => {
           const isDone = currentStageIndex > index;
-          const isActive = currentStageIndex === index;
+          const isFailed = failedStageIndex === index;
+          const isActive = currentStageIndex === index && !isFailed;
           return (
             <div key={stage.key} className="flex items-center gap-3">
               <span
                 className={cn(
                   'flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs font-medium',
                   isDone && 'border-green-500 bg-green-500 text-white',
+                  isFailed && 'border-red-500 text-red-600',
                   isActive &&
                     !isDone &&
                     'border-brand-purple text-brand-purple',
-                  !isDone && !isActive && 'border-slate-200 text-slate-300',
+                  !isDone &&
+                    !isActive &&
+                    !isFailed &&
+                    'border-slate-200 text-slate-300',
                 )}
               >
                 {isDone ? (
                   <CheckIcon className="h-3.5 w-3.5" />
+                ) : isFailed ? (
+                  <XIcon className="h-3.5 w-3.5" />
                 ) : isActive ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
@@ -117,9 +137,11 @@ export function CloakProgress({
                   'text-sm font-medium',
                   isDone
                     ? 'text-slate-600'
-                    : isActive
-                      ? 'text-slate-900'
-                      : 'text-slate-400',
+                    : isFailed
+                      ? 'text-red-700'
+                      : isActive
+                        ? 'text-slate-900'
+                        : 'text-slate-400',
                 )}
               >
                 {stage.label}

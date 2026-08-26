@@ -19,7 +19,10 @@ import { useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { toast } from 'sonner';
 
-import { getTokenBySymbol } from '@/constants/tokenList';
+import {
+  getTokenByMintAddress,
+  getTokenBySymbol,
+} from '@/constants/tokenList';
 import { api } from '@/lib/api';
 import { useUser } from '@/store/user';
 import { classifySolanaError } from '@/utils/solanaTransactionHelpers';
@@ -34,6 +37,11 @@ import {
   withdrawFormSchema,
 } from '../../utils/withdrawFormSchema';
 import { ATAConfirmation } from './ATAConfirmation';
+import {
+  cloakRpcEndpoint,
+  cloakRpcWsEndpoint,
+} from '@/features/wallet/cloak/config';
+
 import { type CloakStartParams, CloakProgress } from './CloakProgress';
 import { TransactionDetails } from './TransactionDetails';
 import { WithdrawForm } from './WithdrawForm';
@@ -62,6 +70,30 @@ export function WithdrawFundsFlow({
 
   const { wallets } = useWallets();
   const { signAndSendTransaction } = useSignAndSendTransaction();
+
+  /**
+   * Base units -> the display amount the success screen shows, using the
+   * token's own decimals. Falls back to the raw value if the mint is not in the
+   * token list, which is still more useful than a blank row.
+   *
+   * Resolved through the same non-hook lookup `handleCloakWithdraw` already
+   * uses. A `useTokenList()` hook here would run on every render of this
+   * component, which the drawer mounts whether or not it is open.
+   */
+  const formatRawAmount = async (
+    amountRaw: string,
+    mint: string,
+  ): Promise<string> => {
+    const decimals = (await getTokenByMintAddress(mint))?.decimals;
+    if (decimals === undefined) return amountRaw;
+    const raw = BigInt(amountRaw);
+    const scale = 10n ** BigInt(decimals);
+    const fraction = (raw % scale)
+      .toString()
+      .padStart(decimals, '0')
+      .replace(/0+$/, '');
+    return fraction ? `${raw / scale}.${fraction}` : `${raw / scale}`;
+  };
 
   const form = useForm<WithdrawFormData>({
     resolver: zodResolver(withdrawFormSchema),
@@ -92,7 +124,10 @@ export function WithdrawFundsFlow({
 
   const cloakConnection = useMemo(
     () =>
-      new Connection(`https://${process.env.NEXT_PUBLIC_RPC_URL}`, 'confirmed'),
+      new Connection(cloakRpcEndpoint(), {
+        commitment: 'confirmed',
+        wsEndpoint: cloakRpcWsEndpoint(),
+      }),
     [],
   );
 
@@ -412,16 +447,21 @@ export function WithdrawFundsFlow({
           mode={cloakParams ? 'start' : 'resume'}
           startParams={cloakParams?.startParams}
           onDone={(result) => {
-            setTxData({
-              signature: result.withdrawSig,
-              tokenAddress: cloakParams?.tokenAddress ?? '',
-              amount: cloakParams?.amount ?? '',
-              recipientAddress: cloakParams?.recipientAddress ?? '',
-              timestamp: Date.now(),
-              type: 'Withdrawn',
-            });
-            setCloakParams(null);
-            setView('success');
+            // Read the details off the result, not off `cloakParams`: a resume
+            // never went through the form, so those params are null and the
+            // success screen would show blank "Sent to" / "Amount Sent" rows.
+            void (async () => {
+              setTxData({
+                signature: result.withdrawSig,
+                tokenAddress: result.mint,
+                amount: await formatRawAmount(result.amountRaw, result.mint),
+                recipientAddress: result.recipient,
+                timestamp: Date.now(),
+                type: 'Withdrawn',
+              });
+              setCloakParams(null);
+              setView('success');
+            })();
           }}
         />
       )}

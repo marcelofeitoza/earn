@@ -6,7 +6,11 @@ import {
   useSignTransaction,
   useWallets,
 } from '@privy-io/react-auth/solana';
-import { PublicKey, Transaction, VersionedTransaction } from '@solana/web3.js';
+import {
+  PublicKey,
+  Transaction,
+  VersionedTransaction,
+} from '@solana/web3.js';
 import { useMemo } from 'react';
 
 /**

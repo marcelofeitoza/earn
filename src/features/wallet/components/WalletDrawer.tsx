@@ -16,7 +16,12 @@ import { cn } from '@/utils/cn';
 import { formatNumberWithSuffix } from '@/utils/formatNumberWithSuffix';
 import { truncatePublicKey } from '@/utils/truncatePublicKey';
 
-import { isCloakEnabled } from '@/features/wallet/cloak/config';
+import {
+  cloakRpcEndpoint,
+  cloakRpcWsEndpoint,
+  isCloakEnabled,
+  isCloakPrivateBalanceEnabled,
+} from '@/features/wallet/cloak/config';
 import { useCloakWithdraw } from '@/features/wallet/cloak/useCloakWithdraw';
 import { useShieldedBalance } from '@/features/wallet/cloak/useShieldedBalance';
 
@@ -64,29 +69,44 @@ export function WalletDrawer({
   // private withdraw left pending by a previous session. `checkPending`
   // reads `localStorage` directly, so it stays accurate across the drawer
   // being re-opened without needing its own polling.
+  //
+  // `checkPending` is a no-op until Privy has produced a wallet, so `signer`
+  // MUST be in the dependency list: the drawer can be open before the wallet
+  // exists (`Header.tsx` opens it straight from a `#wallet` hash on mount,
+  // with no `ready` gate), and without re-running when the signer arrives the
+  // banner would silently never appear for exactly those users.
   const cloakResumeCheck = useCloakWithdraw();
+  const cloakSigner = cloakResumeCheck.signer;
+  const { checkPending: checkCloakPending } = cloakResumeCheck;
   useEffect(() => {
     if (isOpen && view === 'main' && isCloakEnabled()) {
-      void cloakResumeCheck.checkPending();
+      void checkCloakPending();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, view]);
+  }, [isOpen, view, cloakSigner, checkCloakPending]);
 
-  // Shared shielded-balance scan: hoisted here (rather than owned separately
+  // Shared shielded-balance state: hoisted here (rather than owned separately
   // by `ShieldedBalance`/`CloakUnshieldFlow`) so both views read the same
-  // scan result instead of each running its own note scan/signature prompt.
+  // store instead of each running its own note scan/signature prompt.
   const cloakConnection = useMemo(
     () =>
-      new Connection(`https://${process.env.NEXT_PUBLIC_RPC_URL}`, 'confirmed'),
+      new Connection(cloakRpcEndpoint(), {
+        commitment: 'confirmed',
+        wsEndpoint: cloakRpcWsEndpoint(),
+      }),
     [],
   );
   const shieldedBalance = useShieldedBalance(cloakConnection);
+  const { refresh: refreshShieldedBalance } = shieldedBalance;
+  // `{ auto: true }` renders the cached balance immediately (no RPC) and only
+  // starts a real chain scan when the last one is older than
+  // `SHIELDED_SCAN_THROTTLE_MS`. Re-opening the drawer must not re-trigger a
+  // multi-thousand-call scan; the section's Refresh button bypasses this.
+  // Same `signer` dependency reasoning as the resume check above.
   useEffect(() => {
-    if (isOpen && isCloakEnabled()) {
-      void shieldedBalance.refresh();
+    if (isOpen && isCloakPrivateBalanceEnabled()) {
+      void refreshShieldedBalance({ auto: true });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen]);
+  }, [isOpen, cloakSigner, refreshShieldedBalance]);
 
   const handleBack = () => {
     setView('main');
@@ -254,7 +274,7 @@ export function WalletDrawer({
                 </div>
               </div>
             )}
-            {view === 'main' && isCloakEnabled() && (
+            {view === 'main' && isCloakPrivateBalanceEnabled() && (
               <ShieldedBalance {...shieldedBalance} setView={setView} />
             )}
             {view === 'main' && (
