@@ -1,0 +1,5 @@
+# Signing keys and the dumped program binary: materialised by bootstrap.sh,
+# never committed.
+.local/
+# Recreated per ledger by create-alt.mjs.
+alt.txt
